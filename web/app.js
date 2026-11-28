@@ -23,10 +23,22 @@ function toast(msg) {
   toast.t = setTimeout(() => (el.hidden = true), 4500);
 }
 
+// Внутри Telegram (Mini App) браузер может не сохранять cookie, поэтому сессию
+// дублируем в sessionStorage и отправляем заголовком X-Session.
+const TG = window.Telegram?.WebApp;
+const IN_TELEGRAM = Boolean(TG?.initData);
+function sessionHeaders() {
+  const sid = sessionStorage.getItem("sid");
+  return sid ? { "X-Session": sid } : {};
+}
+
 async function api(path, opts = {}) {
   const res = await fetch(path, {
     credentials: "same-origin",
-    headers: opts.body && !(opts.body instanceof FormData) ? { "Content-Type": "application/json" } : {},
+    headers: {
+      ...sessionHeaders(),
+      ...(opts.body && !(opts.body instanceof FormData) ? { "Content-Type": "application/json" } : {}),
+    },
     ...opts,
     body: opts.body && !(opts.body instanceof FormData) ? JSON.stringify(opts.body) : opts.body,
   });
@@ -86,16 +98,16 @@ $("#pass-login").onsubmit = async (e) => {
       method: "POST", credentials: "same-origin", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ login: f.get("login"), password: f.get("password") }),
     });
-    if (!res.ok) {
-      const d = await res.json().catch(() => ({}));
-      throw new Error(typeof d.detail === "string" ? d.detail : "Не удалось войти");
-    }
+    const d = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(typeof d.detail === "string" ? d.detail : "Не удалось войти");
+    if (d.sid) sessionStorage.setItem("sid", d.sid);
     e.target.reset();
     await start();
   });
 };
 $("#logout").onclick = async () => {
   await api("/api/logout", { method: "POST" });
+  sessionStorage.removeItem("sid");
   showLogin();
 };
 
@@ -300,8 +312,27 @@ $("#q-close").onclick = closeQuiz;
 
 // ---------- Запуск ----------
 
+// Сайт открыт кнопкой в Telegram-боте: входим автоматически по подписанным данным Telegram.
+async function telegramLogin() {
+  if (!IN_TELEGRAM) return false;
+  TG.ready();
+  TG.expand();
+  const res = await fetch("/api/auth/webapp", {
+    method: "POST", credentials: "same-origin", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ init_data: TG.initData }),
+  });
+  if (!res.ok) return false;
+  const d = await res.json().catch(() => ({}));
+  if (d.sid) sessionStorage.setItem("sid", d.sid);
+  return true;
+}
+
 async function start() {
   let me;
+  if (IN_TELEGRAM && !start.tgTried) {
+    start.tgTried = true;
+    await telegramLogin().catch(() => false);
+  }
   try { me = await api("/api/me"); } catch { return; }
   history.replaceState(null, "", "/");
   $("#login").hidden = true;
