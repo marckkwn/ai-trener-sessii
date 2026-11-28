@@ -1,0 +1,31 @@
+# Настройки для Render (render.com → New → Blueprint → выбрать этот репозиторий).
+# Секреты (sync: false) Render спросит при создании — их нет в репозитории.
+services:
+  - type: web
+    name: ai-trener-sessii
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt "psycopg[binary]"
+    startCommand: python main.py
+    healthCheckPath: /health
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.13.5
+      - key: AI_PROVIDER
+        value: gemini
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: ANTHROPIC_API_KEY
+        sync: false
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: TELEGRAM_BOT_USERNAME
+        value: ai_trener_sessii_bot
+      - key: SECRET_KEY
+        generateValue: true
+      - key: DEMO_LOGIN
+        sync: false
+      - key: DEMO_PASSWORD
+        sync: false
+      - key: DATABASE_URL
+        sync: false
