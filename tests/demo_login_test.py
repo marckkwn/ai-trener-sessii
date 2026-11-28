@@ -43,6 +43,16 @@ for q in quiz["questions"]:
 res = c.post(f"/api/quizzes/{quiz['id']}/finish").json()
 assert res["total"] == len(quiz["questions"])
 
+# Профиль: данные пользователя и прогресс после теста
+p = c.get("/api/profile").json()
+assert p["user"]["account"] == "test" and p["user"]["name"]
+assert p["stats"]["subjects"] == 1 and p["stats"]["quizzes"] == 1
+assert p["stats"]["answered"] == len(quiz["questions"]) and p["stats"]["streak"] == 1
+assert sum(p["topic_status"].values()) == p["stats"]["topics"] == len(ov["topics"])
+assert p["subjects"][0]["quizzes"] == 1 and len(p["activity"]) == 14 and p["activity"][-1]["quizzes"] == 1
+assert p["recent"][0]["id"] == quiz["id"] and p["recent"][0]["total"] == len(quiz["questions"])
+assert TestClient(app).get("/api/profile").status_code == 401
+
 # Повторный вход не создаёт второй демо-предмет
 c.post("/api/logout")
 c.post("/api/auth/password", json={"login": "teacher", "password": "test-pass-123"})
