@@ -1,0 +1,248 @@
+"""API для веб-приложения. Использует те же функции, что и бот (services.py)."""
+import asyncio
+import hashlib
+import hmac
+import time
+from datetime import date
+
+from fastapi import Depends, FastAPI, File, HTTPException, Request, UploadFile
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+from . import services as svc
+from .config import (BASE_DIR, DEMO_LOGIN, DEMO_PASSWORD, DEV_LOGIN, PASSWORD_LOGIN, SECRET_KEY,
+                     TELEGRAM_BOT_TOKEN, TELEGRAM_BOT_USERNAME)
+
+app = FastAPI(title="ИИ-тренер к сессии")
+WEB_DIR = BASE_DIR / "web"
+COOKIE = "sid"
+
+
+# ---------- Сессия ----------
+
+def _sign(user_id: int) -> str:
+    sig = hmac.new(SECRET_KEY.encode(), str(user_id).encode(), hashlib.sha256).hexdigest()
+    return f"{user_id}.{sig}"
+
+
+def _login_response(user_id: int, redirect: bool = True):
+    resp = RedirectResponse("/", status_code=303) if redirect else JSONResponse({"ok": True})
+    resp.set_cookie(COOKIE, _sign(user_id), max_age=30 * 24 * 3600, httponly=True, samesite="lax")
+    return resp
+
+
+def current_user_id(request: Request) -> int:
+    raw = request.cookies.get(COOKIE, "")
+    uid, _, sig = raw.partition(".")
+    if uid.isdigit() and hmac.compare_digest(_sign(int(uid)), raw) and svc.get_user(int(uid)):
+        return int(uid)
+    raise HTTPException(401, "Нужно войти")
+
+
+@app.exception_handler(svc.UserError)
+async def user_error_handler(_: Request, exc: svc.UserError):
+    return JSONResponse({"detail": str(exc)}, status_code=400)
+
+
+# ---------- Вход ----------
+
+@app.get("/login")
+def login_by_token(token: str):
+    """Ссылка из бота (/web): одноразовый токен → cookie."""
+    user_id = svc.consume_login_token(token)
+    if not user_id:
+        return RedirectResponse("/?error=expired", status_code=303)
+    return _login_response(user_id)
+
+
+class TelegramAuth(BaseModel):
+    id: int
+    auth_date: int
+    hash: str
+    first_name: str | None = None
+    last_name: str | None = None
+    username: str | None = None
+    photo_url: str | None = None
+
+
+@app.post("/api/auth/telegram")
+def login_by_widget(data: TelegramAuth):
+    """Проверка подписи Telegram Login Widget (core.telegram.org/widgets/login)."""
+    if not TELEGRAM_BOT_TOKEN:
+        raise HTTPException(400, "Бот не настроен")
+    fields = {k: v for k, v in data.model_dump().items() if v is not None and k != "hash"}
+    check = "\n".join(f"{k}={fields[k]}" for k in sorted(fields))
+    secret = hashlib.sha256(TELEGRAM_BOT_TOKEN.encode()).digest()
+    expected = hmac.new(secret, check.encode(), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(expected, data.hash) or time.time() - data.auth_date > 86400:
+        raise HTTPException(401, "Подпись Telegram не прошла проверку")
+    name = " ".join(x for x in (data.first_name, data.last_name) if x)
+    user = svc.get_or_create_user(data.id, name)
+    return _login_response(user.id, redirect=False)
+
+
+@app.post("/api/auth/dev")
+def login_dev():
+    if not DEV_LOGIN:
+        raise HTTPException(404)
+    user = svc.get_or_create_user(1, "Тестовый студент")
+    return _login_response(user.id, redirect=False)
+
+
+class PasswordAuth(BaseModel):
+    login: str
+    password: str
+
+
+@app.post("/api/auth/password")
+async def login_by_password(data: PasswordAuth):
+    """Тестовый вход для преподавателя (DEMO_LOGIN / DEMO_PASSWORD в настройках)."""
+    if not PASSWORD_LOGIN:
+        raise HTTPException(404)
+    ok_login = hmac.compare_digest(data.login.strip().encode(), DEMO_LOGIN.encode())
+    ok_pass = hmac.compare_digest(data.password.encode(), DEMO_PASSWORD.encode())
+    if not (ok_login and ok_pass):
+        await asyncio.sleep(1)  # замедляем подбор пароля
+        raise HTTPException(401, "Неверный логин или пароль")
+    from .demo import ensure_demo_user
+    return _login_response(await ensure_demo_user(), redirect=False)
+
+
+@app.post("/api/logout")
+def logout():
+    resp = JSONResponse({"ok": True})
+    resp.delete_cookie(COOKIE)
+    return resp
+
+
+@app.api_route("/health", methods=["GET", "HEAD"])
+def health():
+    """Для мониторинга (UptimeRobot): каждые 5 минут держит сервер бодрствующим,
+    а запрос к базе не даёт Supabase усыпить проект за неактивность."""
+    from sqlalchemy import text
+    from .db import engine
+    try:
+        with engine.connect() as conn:
+            conn.execute(text("SELECT 1"))
+    except Exception:
+        return JSONResponse({"ok": False, "db": "error"}, status_code=503)
+    return {"ok": True}
+
+
+@app.get("/api/config")
+def public_config():
+    return {"bot_username": TELEGRAM_BOT_USERNAME, "dev_login": DEV_LOGIN, "password_login": PASSWORD_LOGIN}
+
+
+# ---------- Данные ----------
+
+@app.get("/api/me")
+def me(uid: int = Depends(current_user_id)):
+    u = svc.get_user(uid)
+    return {"id": u.id, "name": u.name, "lang": u.lang, "current_subject_id": u.current_subject_id}
+
+
+class LangIn(BaseModel):
+    lang: str
+
+
+@app.post("/api/me/lang")
+def set_lang(body: LangIn, uid: int = Depends(current_user_id)):
+    svc.set_lang(uid, body.lang)
+    return {"ok": True}
+
+
+@app.get("/api/subjects")
+def subjects(uid: int = Depends(current_user_id)):
+    return [{"id": s.id, "title": s.title, "exam_date": s.exam_date.isoformat(),
+             "days_left": (s.exam_date - date.today()).days} for s in svc.list_subjects(uid)]
+
+
+class SubjectIn(BaseModel):
+    title: str
+    exam_date: date
+
+
+@app.post("/api/subjects")
+def create_subject(body: SubjectIn, uid: int = Depends(current_user_id)):
+    s = svc.create_subject(uid, body.title, body.exam_date)
+    return {"id": s.id}
+
+
+@app.get("/api/subjects/{subject_id}")
+def subject(subject_id: int, uid: int = Depends(current_user_id)):
+    svc.get_subject(uid, subject_id)
+    svc.set_current_subject(uid, subject_id)  # в боте откроется тот же предмет
+    return svc.subject_overview(uid, subject_id)
+
+
+@app.delete("/api/subjects/{subject_id}")
+def delete_subject(subject_id: int, uid: int = Depends(current_user_id)):
+    svc.delete_subject(uid, subject_id)
+    return {"ok": True}
+
+
+@app.post("/api/subjects/{subject_id}/materials")
+async def upload(subject_id: int, file: UploadFile = File(...), uid: int = Depends(current_user_id)):
+    data = await file.read()
+    if len(data) > 20 * 1024 * 1024:
+        raise HTTPException(400, "Файл больше 20 МБ")
+    topics = await svc.add_material(uid, subject_id, file.filename or "file", data)
+    return {"added": [{"id": t.id, "title": t.title} for t in topics]}
+
+
+@app.post("/api/subjects/{subject_id}/plan")
+def build_plan(subject_id: int, uid: int = Depends(current_user_id)):
+    svc.build_plan(uid, subject_id)
+    return svc.subject_overview(uid, subject_id)
+
+
+class QuizIn(BaseModel):
+    kind: str = "daily"
+
+
+@app.post("/api/subjects/{subject_id}/quiz")
+async def new_quiz(subject_id: int, body: QuizIn, uid: int = Depends(current_user_id)):
+    if body.kind not in ("daily", "review", "final"):
+        raise HTTPException(400, "Неизвестный тип теста")
+    quiz = await svc.create_quiz(uid, subject_id, body.kind)
+    titles = {t.id: t.title for t in svc.topics_of(subject_id)}
+    return {"id": quiz.id, "kind": quiz.kind,
+            "questions": [{"id": q.id, "text": q.text, "options": q.options,
+                           "topic": titles.get(q.topic_id, "")} for q in quiz.questions]}
+
+
+@app.get("/api/quizzes/{quiz_id}")
+def quiz_details(quiz_id: int, uid: int = Depends(current_user_id)):
+    quiz = svc.get_quiz(uid, quiz_id)
+    return {"id": quiz.id, "kind": quiz.kind, "score": quiz.score,
+            "questions": [{"id": q.id, "text": q.text, "options": q.options, "correct": q.correct,
+                           "user_answer": q.user_answer, "explanation": q.explanation,
+                           "source": svc.chunk_source(q.source_chunk_id)} for q in quiz.questions]}
+
+
+class AnswerIn(BaseModel):
+    answer: int
+
+
+@app.post("/api/questions/{question_id}/answer")
+def answer(question_id: int, body: AnswerIn, uid: int = Depends(current_user_id)):
+    q = svc.answer_question(uid, question_id, body.answer)
+    return {"correct": q.user_answer == q.correct, "correct_index": q.correct,
+            "explanation": q.explanation, "source": svc.chunk_source(q.source_chunk_id)}
+
+
+@app.post("/api/quizzes/{quiz_id}/finish")
+def finish(quiz_id: int, uid: int = Depends(current_user_id)):
+    return svc.finish_quiz(uid, quiz_id)
+
+
+# ---------- Статика ----------
+
+app.mount("/static", StaticFiles(directory=WEB_DIR), name="static")
+
+
+@app.get("/")
+def index():
+    return FileResponse(WEB_DIR / "index.html")

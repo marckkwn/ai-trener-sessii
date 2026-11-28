@@ -1,0 +1,609 @@
+"""Общая логика ИИ-тренера. Её вызывают и Telegram-бот, и веб-приложение,
+поэтому данные в обоих интерфейсах всегда одинаковые."""
+import secrets
+from datetime import date, datetime, timedelta
+
+from sqlalchemy import select
+
+from . import ai
+from .config import MAX_MATERIAL_CHARS
+from .db import (Chunk, LoginToken, Material, PlanDay, Question, Quiz, SessionLocal, Subject, Topic, User,
+                 VQuestion, Victorina)
+from .ingest import IngestError, _normalize, extract_text, images_text, split_chunks
+
+WEAK = 0.7          # ниже этого доля верных ответов — тема слабая
+MASTERED = 0.85     # выше — тема выучена, в новый план её не ставим
+
+
+class UserError(Exception):
+    """Ошибка, которую можно показать пользователю как есть."""
+
+
+# ---------- Пользователи и предметы ----------
+
+def get_or_create_user(tg_id: int, name: str = "") -> User:
+    with SessionLocal() as s:
+        user = s.scalar(select(User).where(User.tg_id == tg_id))
+        if not user:
+            user = User(tg_id=tg_id, name=name)
+            s.add(user)
+            s.commit()
+        elif name and user.name != name:
+            user.name = name
+            s.commit()
+        return user
+
+
+def get_user(user_id: int) -> User | None:
+    with SessionLocal() as s:
+        return s.get(User, user_id)
+
+
+def set_lang(user_id: int, lang: str) -> None:
+    with SessionLocal() as s:
+        s.get(User, user_id).lang = lang if lang in ("ru", "kk") else "ru"
+        s.commit()
+
+
+def set_current_subject(user_id: int, subject_id: int) -> None:
+    with SessionLocal() as s:
+        s.get(User, user_id).current_subject_id = subject_id
+        s.commit()
+
+
+def create_subject(user_id: int, title: str, exam_date: date) -> Subject:
+    title = title.strip()[:200]
+    if not title:
+        raise UserError("Название предмета не может быть пустым.")
+    if exam_date <= date.today():
+        raise UserError("Дата экзамена должна быть в будущем.")
+    with SessionLocal() as s:
+        subj = Subject(user_id=user_id, title=title, exam_date=exam_date)
+        s.add(subj)
+        s.flush()
+        s.get(User, user_id).current_subject_id = subj.id
+        s.commit()
+        return subj
+
+
+def list_subjects(user_id: int) -> list[Subject]:
+    with SessionLocal() as s:
+        return list(s.scalars(select(Subject).where(Subject.user_id == user_id).order_by(Subject.exam_date)))
+
+
+def get_subject(user_id: int, subject_id: int) -> Subject:
+    with SessionLocal() as s:
+        subj = s.get(Subject, subject_id)
+        if not subj or subj.user_id != user_id:
+            raise UserError("Предмет не найден.")
+        return subj
+
+
+def current_subject(user_id: int) -> Subject | None:
+    with SessionLocal() as s:
+        user = s.get(User, user_id)
+        if user.current_subject_id:
+            subj = s.get(Subject, user.current_subject_id)
+            if subj and subj.user_id == user_id:
+                return subj
+        return None
+
+
+def delete_subject(user_id: int, subject_id: int) -> None:
+    get_subject(user_id, subject_id)
+    with SessionLocal() as s:
+        s.delete(s.get(Subject, subject_id))
+        user = s.get(User, user_id)
+        if user.current_subject_id == subject_id:
+            user.current_subject_id = None
+        s.commit()
+
+
+# ---------- Материалы и темы ----------
+
+async def add_material(user_id: int, subject_id: int, filename: str, data: bytes | None = None,
+                       images: list[tuple[bytes, str]] | None = None, progress=None) -> list[Topic]:
+    """Загружает материал: файл (data) или несколько фото (images, например альбом из Telegram)
+    → текст (сканы и фото распознаёт ИИ) → фрагменты → ИИ выделяет темы. Возвращает новые темы.
+    progress — необязательная async-функция для сообщений о ходе («распознаю страницы 1–8…»)."""
+    subj = get_subject(user_id, subject_id)
+    user = get_user(user_id)
+    try:
+        if images:
+            text = _normalize(await images_text(images, progress))
+        else:
+            text = await extract_text(filename, data, progress)
+    except (IngestError, ai.AIError) as e:
+        raise UserError(str(e))
+    if progress:
+        await progress("выделяю темы")
+    if len(text) > MAX_MATERIAL_CHARS:
+        raise UserError(f"Файл слишком большой ({len(text)} символов текста, максимум {MAX_MATERIAL_CHARS}). "
+                        "Разделите его на несколько файлов.")
+
+    # 1) Быстро сохраняем материал и фрагменты и сразу закрываем запись в базе,
+    #    чтобы во время запроса к ИИ (несколько секунд) база не была заблокирована.
+    with SessionLocal() as s:
+        material = Material(subject_id=subj.id, filename=filename[:300])
+        s.add(material)
+        s.flush()
+        chunks = [Chunk(material_id=material.id, idx=i, text=t) for i, t in enumerate(split_chunks(text), 1)]
+        s.add_all(chunks)
+        s.commit()
+        material_id = material.id
+        pairs = [(c.id, c.text) for c in chunks]
+
+    # 2) Запрос к ИИ — без открытой транзакции.
+    try:
+        found = await ai.extract_topics(pairs, user.lang)
+    except ai.AIError as e:
+        with SessionLocal() as s:
+            s.delete(s.get(Material, material_id))
+            s.commit()
+        raise UserError(str(e))
+
+    # 3) Сохраняем темы короткой транзакцией.
+    with SessionLocal() as s:
+        start = len(s.scalars(select(Topic.id).where(Topic.subject_id == subj.id)).all())
+        new_topics = [Topic(subject_id=subj.id, position=start + i, title=t.title[:300], summary=t.summary,
+                            difficulty=t.difficulty, chunk_ids=t.chunk_ids) for i, t in enumerate(found)]
+        s.add_all(new_topics)
+        s.commit()
+    if has_plan(subject_id):
+        build_plan(user_id, subject_id)
+    return new_topics
+
+
+def has_plan(subject_id: int) -> bool:
+    with SessionLocal() as s:
+        return s.scalar(select(PlanDay.id).where(PlanDay.subject_id == subject_id).limit(1)) is not None
+
+
+def topics_of(subject_id: int) -> list[Topic]:
+    with SessionLocal() as s:
+        return list(s.scalars(select(Topic).where(Topic.subject_id == subject_id).order_by(Topic.position)))
+
+
+def chunk_source(chunk_id: int | None) -> str:
+    if not chunk_id:
+        return ""
+    with SessionLocal() as s:
+        c = s.get(Chunk, chunk_id)
+        if not c:
+            return ""
+        return f"«{c.material.filename}», фрагмент {c.idx}"
+
+
+def chunk_text(chunk_id: int) -> str:
+    with SessionLocal() as s:
+        c = s.get(Chunk, chunk_id)
+        return c.text if c else ""
+
+
+# ---------- План подготовки ----------
+
+def build_plan(user_id: int, subject_id: int) -> list[PlanDay]:
+    """Раскладывает невыученные темы по дням до экзамена с учётом сложности,
+    которую оценил ИИ. Последний день перед экзаменом — итоговый тест."""
+    subj = get_subject(user_id, subject_id)
+    today = date.today()
+    days_left = (subj.exam_date - today).days
+    if days_left <= 0:
+        raise UserError("Дата экзамена уже прошла. Измените дату или создайте новый предмет.")
+    topics = [t for t in topics_of(subject_id) if t.mastery is None or t.mastery < MASTERED]
+    if not topics:
+        raise UserError("Сначала загрузите материалы курса — темы для плана берутся из них.")
+
+    study_days = max(1, days_left - 1)
+    dates = [today + timedelta(days=i) for i in range(study_days)]
+    final_day = subj.exam_date - timedelta(days=1) if days_left >= 2 else None
+
+    total = sum(t.difficulty for t in topics)
+    per_day = total / len(dates)
+    buckets: list[list[int]] = [[] for _ in dates]
+    acc, day_i = 0.0, 0
+    for t in topics:
+        if acc >= per_day * (day_i + 1) - 1e-9 and day_i < len(dates) - 1:
+            day_i += 1
+        buckets[day_i].append(t.id)
+        acc += t.difficulty
+
+    weak = [t.id for t in topics if t.mastery is not None and t.mastery < WEAK]
+    with SessionLocal() as s:
+        for d in s.scalars(select(PlanDay).where(PlanDay.subject_id == subject_id, PlanDay.day >= today)):
+            s.delete(d)
+        days = []
+        for i, (d, ids) in enumerate(zip(dates, buckets)):
+            days.append(PlanDay(subject_id=subject_id, day=d, kind="study", topic_ids=ids,
+                                review_topic_ids=weak if i == 0 else []))
+        if final_day:
+            days.append(PlanDay(subject_id=subject_id, day=final_day, kind="final", topic_ids=[]))
+        s.add_all(days)
+        s.commit()
+        return days
+
+
+def plan_of(subject_id: int) -> list[PlanDay]:
+    with SessionLocal() as s:
+        return list(s.scalars(select(PlanDay).where(PlanDay.subject_id == subject_id).order_by(PlanDay.day)))
+
+
+def today_day(subject_id: int) -> PlanDay | None:
+    with SessionLocal() as s:
+        return s.scalar(select(PlanDay).where(PlanDay.subject_id == subject_id, PlanDay.day == date.today()))
+
+
+# ---------- Тесты ----------
+
+def _gather_chunks(topics: list[Topic], budget: int = 60000) -> dict[int, str]:
+    """Фрагменты лекций для выбранных тем: по очереди от каждой темы, всего до ~budget символов."""
+    chunks: dict[int, str] = {}
+    queues = [list(t.chunk_ids) for t in topics]
+    while budget > 0 and any(queues):
+        for q in queues:
+            if q and budget > 0:
+                cid = q.pop(0)
+                if cid not in chunks:
+                    txt = chunk_text(cid)
+                    chunks[cid] = txt
+                    budget -= len(txt)
+    return chunks
+
+
+async def create_quiz(user_id: int, subject_id: int, kind: str = "daily") -> Quiz:
+    """kind: daily — темы дня и повторение; review — только слабые темы; final — весь курс."""
+    get_subject(user_id, subject_id)
+    user = get_user(user_id)
+    all_topics = topics_of(subject_id)
+    if not all_topics:
+        raise UserError("Сначала загрузите материалы курса.")
+    by_id = {t.id: t for t in all_topics}
+
+    if kind == "final":
+        ordered = sorted(all_topics, key=lambda t: (t.mastery if t.mastery is not None else -1))
+        chosen = ordered[:10]
+        n = 15
+    elif kind == "review":
+        chosen = [t for t in all_topics if t.mastery is not None and t.mastery < WEAK]
+        if not chosen:
+            raise UserError("Слабых тем пока нет — пройдите тест по темам дня.")
+        n = min(12, max(5, 3 * len(chosen)))
+    else:
+        day = today_day(subject_id)
+        if day and day.kind == "final":
+            return await create_quiz(user_id, subject_id, "final")
+        ids = (day.topic_ids + day.review_topic_ids) if day else []
+        chosen = [by_id[i] for i in dict.fromkeys(ids) if i in by_id]
+        if not chosen:  # плана нет или на сегодня пусто — берём ещё не проверенные темы
+            chosen = [t for t in all_topics if t.mastery is None][:3] or all_topics[:3]
+        n = min(12, max(5, 3 * len(chosen)))
+
+    chunks = _gather_chunks(chosen)
+    try:
+        generated = await ai.generate_questions([{"id": t.id, "title": t.title} for t in chosen],
+                                                chunks, n, user.lang,
+                                                topic_chunks={t.id: list(t.chunk_ids) for t in chosen})
+    except ai.AIError as e:
+        raise UserError(str(e))
+
+    with SessionLocal() as s:
+        quiz = Quiz(subject_id=subject_id, kind=kind)
+        s.add(quiz)
+        s.flush()
+        s.add_all(Question(quiz_id=quiz.id, position=i, topic_id=q.topic_id, text=q.question,
+                           options=q.options, correct=q.correct_index, explanation=q.explanation,
+                           source_chunk_id=q.source_chunk_id) for i, q in enumerate(generated))
+        s.commit()
+        quiz_id = quiz.id
+    return get_quiz(user_id, quiz_id)  # с загруженными вопросами
+
+
+def get_quiz(user_id: int, quiz_id: int) -> Quiz:
+    with SessionLocal() as s:
+        quiz = s.get(Quiz, quiz_id)
+        if not quiz or quiz.subject.user_id != user_id:
+            raise UserError("Тест не найден.")
+        quiz.questions  # загрузить вопросы
+        return quiz
+
+
+def answer_question(user_id: int, question_id: int, answer: int) -> Question:
+    with SessionLocal() as s:
+        q = s.get(Question, question_id)
+        if not q or q.quiz.subject.user_id != user_id:
+            raise UserError("Вопрос не найден.")
+        if q.quiz.finished_at:
+            raise UserError("Этот тест уже завершён.")
+        if q.user_answer is None:
+            q.user_answer = int(answer)
+            s.commit()
+        return q
+
+
+def finish_quiz(user_id: int, quiz_id: int) -> dict:
+    """Подводит итог: обновляет освоение тем и ставит слабые темы на повторение."""
+    with SessionLocal() as s:
+        quiz = s.get(Quiz, quiz_id)
+        if not quiz or quiz.subject.user_id != user_id:
+            raise UserError("Тест не найден.")
+        answered = [q for q in quiz.questions if q.user_answer is not None]
+        per_topic: dict[int, list[int]] = {}
+        for q in answered:
+            per_topic.setdefault(q.topic_id, []).append(1 if q.user_answer == q.correct else 0)
+
+        if not quiz.finished_at:
+            for topic_id, marks in per_topic.items():
+                t = s.get(Topic, topic_id)
+                if not t:
+                    continue
+                ratio = sum(marks) / len(marks)
+                t.mastery = ratio if t.mastery is None else round(0.5 * t.mastery + 0.5 * ratio, 3)
+                t.answered += len(marks)
+            quiz.finished_at = datetime.now()
+            quiz.score = (sum(sum(m) for m in per_topic.values()) / len(answered)) if answered else 0.0
+
+            today = date.today()
+            day = s.scalar(select(PlanDay).where(PlanDay.subject_id == quiz.subject_id, PlanDay.day == today))
+            if day and quiz.kind in ("daily", "final"):
+                day.done = True
+            weak_ids = [tid for tid, m in per_topic.items() if sum(m) / len(m) < WEAK]
+            if weak_ids:
+                nxt = s.scalar(select(PlanDay).where(PlanDay.subject_id == quiz.subject_id, PlanDay.day > today)
+                               .order_by(PlanDay.day).limit(1))
+                if nxt:
+                    nxt.review_topic_ids = list(dict.fromkeys(list(nxt.review_topic_ids) + weak_ids))
+            s.commit()
+
+        topics = {t.id: t for t in s.scalars(select(Topic).where(Topic.id.in_(per_topic.keys())))}
+        return {
+            "score": quiz.score,
+            "correct": sum(sum(m) for m in per_topic.values()),
+            "total": len(answered),
+            "topics": [{"id": tid, "title": topics[tid].title if tid in topics else "?",
+                        "correct": sum(m), "total": len(m), "weak": sum(m) / len(m) < WEAK}
+                       for tid, m in per_topic.items()],
+        }
+
+
+# ---------- Прогресс ----------
+
+def topic_status(t: Topic) -> str:
+    if t.mastery is None:
+        return "new"
+    if t.mastery >= MASTERED:
+        return "good"
+    if t.mastery >= WEAK:
+        return "ok"
+    return "weak"
+
+
+def subject_overview(user_id: int, subject_id: int) -> dict:
+    subj = get_subject(user_id, subject_id)
+    topics = topics_of(subject_id)
+    by_id = {t.id: t for t in topics}
+    with SessionLocal() as s:
+        materials = list(s.scalars(select(Material).where(Material.subject_id == subject_id)))
+        quizzes = list(s.scalars(select(Quiz).where(Quiz.subject_id == subject_id, Quiz.finished_at.is_not(None))
+                                 .order_by(Quiz.finished_at.desc())))
+        mat_list = [{"id": m.id, "filename": m.filename, "chunks": len(m.chunks),
+                     "created_at": m.created_at.isoformat()} for m in materials]
+    tested = [t for t in topics if t.mastery is not None]
+    readiness = round(100 * sum(t.mastery for t in tested) / len(topics)) if topics else 0
+    return {
+        "id": subj.id, "title": subj.title, "exam_date": subj.exam_date.isoformat(),
+        "days_left": (subj.exam_date - date.today()).days,
+        "readiness": readiness,
+        "topics": [{"id": t.id, "title": t.title, "summary": t.summary, "difficulty": t.difficulty,
+                    "mastery": t.mastery, "answered": t.answered, "status": topic_status(t)} for t in topics],
+        "plan": [{"id": d.id, "day": d.day.isoformat(), "kind": d.kind, "done": d.done,
+                  "topics": [{"id": i, "title": by_id[i].title} for i in d.topic_ids if i in by_id],
+                  "review": [{"id": i, "title": by_id[i].title} for i in d.review_topic_ids if i in by_id]}
+                 for d in plan_of(subject_id)],
+        "materials": mat_list,
+        "quizzes": [{"id": q.id, "kind": q.kind, "score": q.score,
+                     "finished_at": q.finished_at.isoformat()} for q in quizzes],
+    }
+
+
+# ---------- Викторины для Quizizz ----------
+
+def create_victorina(user_id: int, title: str, subject_id: int | None = None) -> Victorina:
+    with SessionLocal() as s:
+        v = Victorina(user_id=user_id, title=title.strip()[:200] or "Викторина", subject_id=subject_id)
+        s.add(v)
+        s.commit()
+        return v
+
+
+def get_victorina(user_id: int, victorina_id: int) -> Victorina:
+    with SessionLocal() as s:
+        v = s.get(Victorina, victorina_id)
+        if not v or v.user_id != user_id:
+            raise UserError("Викторина не найдена.")
+        v.questions  # загрузить вопросы
+        return v
+
+
+def last_victorina(user_id: int) -> Victorina | None:
+    with SessionLocal() as s:
+        v = s.scalar(select(Victorina).where(Victorina.user_id == user_id).order_by(Victorina.id.desc()).limit(1))
+        if v:
+            v.questions
+        return v
+
+
+def _append_vquestions(victorina_id: int, items: list[dict]) -> int:
+    with SessionLocal() as s:
+        start = len(s.scalars(select(VQuestion.id).where(VQuestion.victorina_id == victorina_id)).all())
+        s.add_all(VQuestion(victorina_id=victorina_id, position=start + i, **item) for i, item in enumerate(items))
+        s.commit()
+    return len(items)
+
+
+async def generate_victorina(user_id: int, victorina_id: int, topic_ids: list[int], n: int) -> int:
+    """ИИ составляет n вопросов только по выбранным темам текущего предмета."""
+    v = get_victorina(user_id, victorina_id)
+    if not v.subject_id:
+        raise UserError("У этой викторины нет предмета — темы выбрать нельзя.")
+    chosen = [t for t in topics_of(v.subject_id) if t.id in set(topic_ids)]
+    if not chosen:
+        raise UserError("Выберите хотя бы одну тему.")
+    user = get_user(user_id)
+    try:
+        generated = await ai.generate_questions([{"id": t.id, "title": t.title} for t in chosen],
+                                                _gather_chunks(chosen), n, user.lang,
+                                                topic_chunks={t.id: list(t.chunk_ids) for t in chosen})
+    except ai.AIError as e:
+        raise UserError(str(e))
+    titles = {t.id: t.title for t in chosen}
+    return _append_vquestions(victorina_id, [
+        {"text": q.question, "options": q.options, "correct": q.correct_index, "explanation": q.explanation,
+         "topic_title": titles.get(q.topic_id, ""), "source": "ai"} for q in generated])
+
+
+async def import_questions(user_id: int, victorina_id: int, text: str) -> int:
+    """Готовые вопросы пользователя (любой формат) → вопросы викторины."""
+    get_victorina(user_id, victorina_id)
+    if len(text.strip()) < 10:
+        raise UserError("Не нашёл вопросов в сообщении.")
+    try:
+        parsed = await ai.parse_questions(text[:100000])
+    except ai.AIError as e:
+        raise UserError(str(e))
+    if not parsed:
+        raise UserError("Не удалось распознать вопросы. Отметьте правильный вариант звёздочкой (*) "
+                        "или строкой «Ответ: B» — пример есть в подсказке /import.")
+    return _append_vquestions(victorina_id, [
+        {"text": q.question, "options": q.options[:5], "correct": q.correct_index,
+         "explanation": q.explanation, "source": "user"} for q in parsed])
+
+
+async def text_from_images(images: list[tuple[bytes, str]], progress=None) -> str:
+    """Текст с фото (например, сфотографированные вопросы для /import)."""
+    try:
+        return _normalize(await images_text(images, progress))
+    except (IngestError, ai.AIError) as e:
+        raise UserError(str(e))
+
+
+async def text_from_upload(filename: str, data: bytes, progress=None) -> str:
+    """Текст из файла с готовыми вопросами: txt, docx, pdf (в т.ч. скан), фото, xlsx, csv."""
+    ext = filename.lower().rsplit(".", 1)[-1] if "." in filename else ""
+    if ext in ("xlsx", "xlsm"):
+        import io
+        from openpyxl import load_workbook
+        try:
+            wb = load_workbook(io.BytesIO(data), read_only=True, data_only=True)
+        except Exception:
+            raise UserError("Не удалось открыть таблицу Excel.")
+        rows = []
+        for ws in wb.worksheets:
+            for row in ws.iter_rows(values_only=True):
+                cells = [str(c).strip() for c in row if c is not None and str(c).strip()]
+                if cells:
+                    rows.append(" | ".join(cells))
+        return "Таблица (столбцы разделены «|»):\n" + "\n".join(rows)
+    if ext == "csv":
+        return "Таблица CSV:\n" + data.decode("utf-8-sig", errors="replace")
+    try:
+        return await extract_text(filename, data, progress)
+    except (IngestError, ai.AIError) as e:
+        raise UserError(str(e))
+
+
+def toggle_vquestion(user_id: int, question_id: int) -> int:
+    """Включает/исключает вопрос из викторины. Возвращает id викторины."""
+    with SessionLocal() as s:
+        q = s.get(VQuestion, question_id)
+        if not q or q.victorina.user_id != user_id:
+            raise UserError("Вопрос не найден.")
+        q.included = not q.included
+        s.commit()
+        return q.victorina_id
+
+
+def set_all_vquestions(user_id: int, victorina_id: int, included: bool) -> None:
+    get_victorina(user_id, victorina_id)
+    with SessionLocal() as s:
+        for q in s.scalars(select(VQuestion).where(VQuestion.victorina_id == victorina_id)):
+            q.included = included
+        s.commit()
+
+
+# Столбцы шаблона импорта из таблицы Quizizz / Wayground.
+QUIZIZZ_HEADERS = ["Question Text", "Question Type", "Option 1", "Option 2", "Option 3", "Option 4",
+                   "Option 5", "Correct Answer", "Time in seconds", "Image Link", "Answer explanation"]
+
+
+def export_quizizz(user_id: int, victorina_id: int) -> tuple[str, bytes, int]:
+    """Excel-файл в формате импорта Quizizz: (имя файла, содержимое, число вопросов)."""
+    import io
+    import re as _re
+    from openpyxl import Workbook
+    from openpyxl.styles import Alignment, Font
+
+    v = get_victorina(user_id, victorina_id)
+    included = [q for q in v.questions if q.included]
+    if not included:
+        raise UserError("В викторине нет выбранных вопросов.")
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Quizizz"
+    ws.append(QUIZIZZ_HEADERS)
+    for q in included:
+        opts = (list(q.options) + [""] * 5)[:5]
+        ws.append([q.text, "Multiple Choice", *opts, str(q.correct + 1), q.time_sec, "", q.explanation])
+    for cell in ws[1]:
+        cell.font = Font(bold=True)
+    widths = [60, 16, 28, 28, 28, 28, 28, 15, 15, 14, 50]
+    for i, w in enumerate(widths):
+        ws.column_dimensions[chr(65 + i)].width = w
+    for row in ws.iter_rows(min_row=2):
+        for cell in row:
+            cell.alignment = Alignment(wrap_text=True, vertical="top")
+    buf = io.BytesIO()
+    wb.save(buf)
+    safe = _re.sub(r"[^\w\- ]+", "", v.title, flags=_re.UNICODE).strip().replace(" ", "_")[:60] or "victorina"
+    return f"Quizizz_{safe}.xlsx", buf.getvalue(), len(included)
+
+
+# ---------- Вход в веб-приложение ----------
+
+def create_login_token(user_id: int) -> str:
+    token = secrets.token_urlsafe(24)
+    with SessionLocal() as s:
+        s.add(LoginToken(token=token, user_id=user_id, expires_at=datetime.now() + timedelta(minutes=15)))
+        s.commit()
+    return token
+
+
+def consume_login_token(token: str) -> int | None:
+    with SessionLocal() as s:
+        lt = s.get(LoginToken, token)
+        if not lt:
+            return None
+        user_id = lt.user_id if lt.expires_at > datetime.now() else None
+        s.delete(lt)
+        s.commit()
+        return user_id
+
+
+# ---------- Напоминания ----------
+
+def due_reminders() -> list[tuple[int, str, PlanDay, str]]:
+    """Сегодняшние дни плана, о которых ещё не напомнили: (tg_id, язык, день, предмет)."""
+    with SessionLocal() as s:
+        rows = s.execute(
+            select(PlanDay, Subject, User).join(Subject, PlanDay.subject_id == Subject.id)
+            .join(User, Subject.user_id == User.id)
+            .where(PlanDay.day == date.today(), PlanDay.reminded.is_(False), PlanDay.done.is_(False))
+        ).all()
+        return [(u.tg_id, u.lang, d, subj.title) for d, subj, u in rows]
+
+
+def mark_reminded(day_id: int) -> None:
+    with SessionLocal() as s:
+        d = s.get(PlanDay, day_id)
+        if d:
+            d.reminded = True
+            s.commit()

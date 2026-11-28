@@ -1,0 +1,176 @@
+"""Модели базы данных. Бот и веб-приложение работают с одной и той же базой."""
+from datetime import date, datetime
+
+from sqlalchemy import (
+    JSON, BigInteger, Boolean, Date, DateTime, Float, ForeignKey, Integer, String, Text,
+    create_engine, event,
+)
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship, sessionmaker
+
+from .config import DATABASE_URL
+
+IS_SQLITE = DATABASE_URL.startswith("sqlite")
+engine = create_engine(
+    DATABASE_URL,
+    # timeout: если база занята другой записью, ждать до 30 с, а не падать сразу
+    connect_args={"check_same_thread": False, "timeout": 30} if IS_SQLITE else {},
+    pool_pre_ping=True,
+)
+
+if IS_SQLITE:
+    @event.listens_for(engine, "connect")
+    def _sqlite_pragmas(dbapi_conn, _):
+        # WAL: чтение не блокируется записью — бот и сайт работают одновременно
+        cur = dbapi_conn.cursor()
+        cur.execute("PRAGMA journal_mode=WAL")
+        cur.execute("PRAGMA busy_timeout=30000")
+        cur.execute("PRAGMA foreign_keys=ON")
+        cur.close()
+SessionLocal = sessionmaker(bind=engine, expire_on_commit=False)
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+class User(Base):
+    __tablename__ = "users"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    tg_id: Mapped[int] = mapped_column(BigInteger, unique=True, index=True)
+    name: Mapped[str] = mapped_column(String(200), default="")
+    lang: Mapped[str] = mapped_column(String(2), default="ru")  # ru | kk
+    current_subject_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
+    subjects: Mapped[list["Subject"]] = relationship(back_populates="user", cascade="all, delete-orphan")
+
+
+class Subject(Base):
+    __tablename__ = "subjects"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    title: Mapped[str] = mapped_column(String(200))
+    exam_date: Mapped[date] = mapped_column(Date)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
+    user: Mapped[User] = relationship(back_populates="subjects")
+    materials: Mapped[list["Material"]] = relationship(back_populates="subject", cascade="all, delete-orphan")
+    topics: Mapped[list["Topic"]] = relationship(
+        back_populates="subject", cascade="all, delete-orphan", order_by="Topic.position")
+    plan_days: Mapped[list["PlanDay"]] = relationship(
+        back_populates="subject", cascade="all, delete-orphan", order_by="PlanDay.day")
+    quizzes: Mapped[list["Quiz"]] = relationship(back_populates="subject", cascade="all, delete-orphan")
+
+
+class Material(Base):
+    __tablename__ = "materials"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    subject_id: Mapped[int] = mapped_column(ForeignKey("subjects.id"), index=True)
+    filename: Mapped[str] = mapped_column(String(300))
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
+    subject: Mapped[Subject] = relationship(back_populates="materials")
+    chunks: Mapped[list["Chunk"]] = relationship(
+        back_populates="material", cascade="all, delete-orphan", order_by="Chunk.idx")
+
+
+class Chunk(Base):
+    """Фрагмент лекции. ИИ ссылается на фрагменты, когда составляет вопросы и объяснения."""
+    __tablename__ = "chunks"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    material_id: Mapped[int] = mapped_column(ForeignKey("materials.id"), index=True)
+    idx: Mapped[int] = mapped_column(Integer)  # номер фрагмента внутри материала, с 1
+    text: Mapped[str] = mapped_column(Text)
+    material: Mapped[Material] = relationship(back_populates="chunks")
+
+
+class Topic(Base):
+    __tablename__ = "topics"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    subject_id: Mapped[int] = mapped_column(ForeignKey("subjects.id"), index=True)
+    position: Mapped[int] = mapped_column(Integer, default=0)
+    title: Mapped[str] = mapped_column(String(300))
+    summary: Mapped[str] = mapped_column(Text, default="")
+    difficulty: Mapped[int] = mapped_column(Integer, default=2)  # 1 лёгкая, 2 средняя, 3 сложная
+    chunk_ids: Mapped[list] = mapped_column(JSON, default=list)
+    mastery: Mapped[float | None] = mapped_column(Float, nullable=True)  # 0..1, None = ещё не проверяли
+    answered: Mapped[int] = mapped_column(Integer, default=0)
+    subject: Mapped[Subject] = relationship(back_populates="topics")
+
+
+class PlanDay(Base):
+    __tablename__ = "plan_days"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    subject_id: Mapped[int] = mapped_column(ForeignKey("subjects.id"), index=True)
+    day: Mapped[date] = mapped_column(Date, index=True)
+    kind: Mapped[str] = mapped_column(String(10), default="study")  # study | final
+    topic_ids: Mapped[list] = mapped_column(JSON, default=list)
+    review_topic_ids: Mapped[list] = mapped_column(JSON, default=list)
+    done: Mapped[bool] = mapped_column(Boolean, default=False)
+    reminded: Mapped[bool] = mapped_column(Boolean, default=False)
+    subject: Mapped[Subject] = relationship(back_populates="plan_days")
+
+
+class Quiz(Base):
+    __tablename__ = "quizzes"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    subject_id: Mapped[int] = mapped_column(ForeignKey("subjects.id"), index=True)
+    kind: Mapped[str] = mapped_column(String(10), default="daily")  # daily | review | final
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    score: Mapped[float | None] = mapped_column(Float, nullable=True)
+    subject: Mapped[Subject] = relationship(back_populates="quizzes")
+    questions: Mapped[list["Question"]] = relationship(
+        back_populates="quiz", cascade="all, delete-orphan", order_by="Question.position")
+
+
+class Question(Base):
+    __tablename__ = "questions"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    quiz_id: Mapped[int] = mapped_column(ForeignKey("quizzes.id"), index=True)
+    position: Mapped[int] = mapped_column(Integer)
+    topic_id: Mapped[int] = mapped_column(Integer)
+    text: Mapped[str] = mapped_column(Text)
+    options: Mapped[list] = mapped_column(JSON)
+    correct: Mapped[int] = mapped_column(Integer)
+    explanation: Mapped[str] = mapped_column(Text, default="")
+    source_chunk_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    user_answer: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    quiz: Mapped[Quiz] = relationship(back_populates="questions")
+
+
+class Victorina(Base):
+    """Викторина для Quizizz: вопросы, сгенерированные ИИ по выбранным темам и/или присланные пользователем."""
+    __tablename__ = "victorinas"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    subject_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    title: Mapped[str] = mapped_column(String(200))
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
+    questions: Mapped[list["VQuestion"]] = relationship(
+        back_populates="victorina", cascade="all, delete-orphan", order_by="VQuestion.position")
+
+
+class VQuestion(Base):
+    __tablename__ = "victorina_questions"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    victorina_id: Mapped[int] = mapped_column(ForeignKey("victorinas.id"), index=True)
+    position: Mapped[int] = mapped_column(Integer)
+    text: Mapped[str] = mapped_column(Text)
+    options: Mapped[list] = mapped_column(JSON)
+    correct: Mapped[int] = mapped_column(Integer)
+    explanation: Mapped[str] = mapped_column(Text, default="")
+    topic_title: Mapped[str] = mapped_column(String(300), default="")
+    source: Mapped[str] = mapped_column(String(10), default="ai")  # ai | user
+    included: Mapped[bool] = mapped_column(Boolean, default=True)
+    time_sec: Mapped[int] = mapped_column(Integer, default=30)
+    victorina: Mapped[Victorina] = relationship(back_populates="questions")
+
+
+class LoginToken(Base):
+    """Одноразовая ссылка входа в веб-приложение, которую выдаёт бот."""
+    __tablename__ = "login_tokens"
+    token: Mapped[str] = mapped_column(String(64), primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"))
+    expires_at: Mapped[datetime] = mapped_column(DateTime)
+
+
+def init_db() -> None:
+    Base.metadata.create_all(engine)

@@ -1,0 +1,397 @@
+"""Вся работа ИИ: распознавание фото, выделение тем, вопросы для тестов.
+
+Провайдер выбирается в .env переменной AI_PROVIDER:
+  claude — Claude API (основной вариант проекта);
+  gemini — Gemini API с бесплатным лимитом (для разработки, пока нет баланса Claude);
+  mock   — без ИИ и без интернета: шаблонные темы и вопросы, чтобы проверить бота и сайт.
+
+Каждый запрос к модели возвращает JSON по заданной схеме (structured outputs),
+поэтому ответ всегда можно разобрать и проверить кодом.
+"""
+import base64
+import json
+import random
+import re
+from typing import Any
+
+from pydantic import BaseModel, Field, ValidationError
+
+from .config import AI_PROVIDER, ANTHROPIC_API_KEY, CLAUDE_MODEL, GEMINI_API_KEY, GEMINI_MODEL
+
+LANG_NAMES = {"ru": "русском", "kk": "казахском"}
+
+
+class AIError(Exception):
+    """Ошибка, текст которой можно показать пользователю."""
+
+
+def provider_name() -> str:
+    return {"claude": f"Claude ({CLAUDE_MODEL})", "gemini": f"Gemini ({GEMINI_MODEL})",
+            "mock": "тестовый режим без ИИ"}[AI_PROVIDER]
+
+
+# Содержимое запроса описывается одинаково для всех провайдеров:
+#   {"type": "text", "text": "..."}  или  {"type": "image", "data": b"...", "mime": "image/png"}
+
+# ---------- Claude ----------
+
+_claude = None
+
+
+def _strict(schema: dict) -> dict:
+    """Добавляет additionalProperties: false во все объекты схемы (нужно для structured outputs)."""
+    if isinstance(schema, dict):
+        if schema.get("type") == "object":
+            schema["additionalProperties"] = False
+            schema["required"] = list(schema.get("properties", {}).keys())
+        for v in schema.values():
+            if isinstance(v, (dict, list)):
+                _strict(v)
+    elif isinstance(schema, list):
+        for v in schema:
+            _strict(v)
+    return schema
+
+
+async def _ask_claude(system: str, parts: list[dict], model_cls: type[BaseModel], effort: str) -> str:
+    import anthropic
+    global _claude
+    if not ANTHROPIC_API_KEY:
+        raise AIError("Не задан ANTHROPIC_API_KEY в файле .env — ИИ-функции недоступны.")
+    if _claude is None:
+        _claude = anthropic.AsyncAnthropic(api_key=ANTHROPIC_API_KEY)
+    def block(p: dict) -> dict:
+        if p["type"] == "text":
+            return {"type": "text", "text": p["text"]}
+        b64 = base64.standard_b64encode(p["data"]).decode()
+        if p["mime"] == "application/pdf":  # PDF Claude читает целиком: и текст, и сканы страниц
+            return {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": b64}}
+        return {"type": "image", "source": {"type": "base64", "media_type": p["mime"], "data": b64}}
+
+    content = [block(p) for p in parts]
+    try:
+        response = await _claude.beta.messages.create(
+            model=CLAUDE_MODEL,
+            max_tokens=16000,
+            system=system,
+            messages=[{"role": "user", "content": content}],
+            output_config={"effort": effort, "format": {"type": "json_schema",
+                                                        "schema": _strict(model_cls.model_json_schema())}},
+            # Если модель откажется отвечать по соображениям безопасности,
+            # API само повторит запрос на запасной модели.
+            betas=["server-side-fallback-2026-07-01"],
+            fallbacks="default",
+        )
+    except anthropic.AuthenticationError:
+        raise AIError("Неверный ANTHROPIC_API_KEY. Проверьте ключ в файле .env.")
+    except anthropic.RateLimitError:
+        raise AIError("Слишком много запросов к ИИ. Подождите минуту и попробуйте снова.")
+    except anthropic.APIStatusError as e:
+        if e.status_code == 400 and "credit" in str(e.message).lower():
+            raise AIError("На балансе Claude API закончились деньги. Пополните баланс в console.anthropic.com.")
+        raise AIError(f"Ошибка ИИ-сервиса ({e.status_code}). Попробуйте позже.")
+    except anthropic.APIConnectionError:
+        raise AIError("Нет связи с ИИ-сервисом. Проверьте интернет.")
+    if response.stop_reason == "refusal":
+        raise AIError("ИИ отказался обрабатывать этот материал.")
+    if response.stop_reason == "max_tokens":
+        raise AIError("Ответ ИИ получился слишком длинным. Попробуйте загрузить материал частями.")
+    texts = [b.text for b in response.content if b.type == "text"]
+    if not texts:
+        raise AIError("ИИ вернул пустой ответ. Попробуйте ещё раз.")
+    return texts[-1]
+
+
+# ---------- Gemini ----------
+
+_gemini = None
+
+
+async def _ask_gemini(system: str, parts: list[dict], model_cls: type[BaseModel], effort: str) -> str:
+    from google import genai
+    from google.genai import errors, types
+    global _gemini
+    if not GEMINI_API_KEY:
+        raise AIError("Не задан GEMINI_API_KEY в файле .env — ИИ-функции недоступны.")
+    if _gemini is None:
+        # Таймаут 120 с и не больше 2 попыток, чтобы бот не «висел» минутами.
+        _gemini = genai.Client(api_key=GEMINI_API_KEY, http_options=types.HttpOptions(
+            timeout=120_000, retry_options=types.HttpRetryOptions(attempts=2)))
+    contents = [types.Part.from_text(text=p["text"]) if p["type"] == "text"
+                else types.Part.from_bytes(data=p["data"], mime_type=p["mime"]) for p in parts]
+    try:
+        response = await _gemini.aio.models.generate_content(
+            model=GEMINI_MODEL,
+            contents=contents,
+            config=types.GenerateContentConfig(
+                system_instruction=system,
+                response_mime_type="application/json",
+                response_json_schema=model_cls.model_json_schema(),
+            ),
+        )
+    except errors.ClientError as e:
+        if e.code == 429:
+            raise AIError("Исчерпан бесплатный лимит Gemini. Подождите минуту (или до завтра) и попробуйте снова.")
+        if e.code in (400, 401, 403) and "key" in str(e).lower():
+            raise AIError("Неверный GEMINI_API_KEY. Проверьте ключ в файле .env.")
+        if e.code == 404:
+            raise AIError(f"Модель {GEMINI_MODEL} недоступна для вашего ключа. "
+                          "Укажите другую в GEMINI_MODEL в файле .env (например, gemini-3.5-flash-lite).")
+        raise AIError(f"Ошибка ИИ-сервиса Gemini ({e.code}). Попробуйте позже.")
+    except errors.ServerError as e:
+        if e.code == 504:
+            raise AIError("Gemini не успел ответить. Попробуйте ещё раз или укажите более лёгкую модель в GEMINI_MODEL.")
+        raise AIError("Сервис Gemini временно недоступен. Попробуйте позже.")
+    except errors.APIError as e:
+        raise AIError(f"Ошибка ИИ-сервиса Gemini: {e}")
+    except OSError:
+        raise AIError("Нет связи с ИИ-сервисом. Проверьте интернет.")
+    if not response.text:
+        raise AIError("ИИ вернул пустой ответ (возможно, сработал фильтр безопасности). Попробуйте ещё раз.")
+    return response.text
+
+
+async def _ask_json(system: str, parts: list[dict], model_cls: type[BaseModel], effort: str = "medium") -> Any:
+    """Один запрос к выбранной модели с ответом строго в виде JSON по схеме model_cls."""
+    ask = _ask_gemini if AI_PROVIDER == "gemini" else _ask_claude
+    raw = await ask(system, parts, model_cls, effort)
+    try:
+        return model_cls.model_validate(json.loads(raw))
+    except (json.JSONDecodeError, ValidationError):
+        raise AIError("Не удалось разобрать ответ ИИ. Попробуйте ещё раз.")
+
+
+def _text(s: str) -> list[dict]:
+    return [{"type": "text", "text": s}]
+
+
+# ---------- 1. Распознавание фото конспекта ----------
+
+class _Transcript(BaseModel):
+    text: str = Field(description="Весь текст, по порядку, без пересказа")
+
+
+OCR_SYSTEM = (
+    "Ты точно переписываешь учебные материалы с фотографий и сканов: печатный текст, слайды, "
+    "рукописные конспекты, таблицы. Пиши на том же языке, что в оригинале (казахский, русский, английский), "
+    "не переводи и не пересказывай. Сохраняй переносы строк и пустые строки между абзацами, "
+    "заголовки, определения, списки и формулы; таблицы передавай "
+    "строками «ячейка | ячейка». Неразборчивое слово помечай [неразборчиво]. Ничего не добавляй от себя. "
+    "Если учебного текста нет, верни пустую строку."
+)
+
+
+def _shrink_image(data: bytes, mime: str) -> tuple[bytes, str]:
+    """Большие фото (снимки с телефона по 5–15 МБ) уменьшаем до ~2000 px — ИИ-сервисы ограничивают размер."""
+    claude_ok = mime in ("image/jpeg", "image/png", "image/webp", "image/gif")
+    if len(data) <= 3_500_000 and (claude_ok or AI_PROVIDER == "gemini"):
+        return data, mime
+    import io
+    from PIL import Image, ImageOps
+    try:
+        img = ImageOps.exif_transpose(Image.open(io.BytesIO(data))).convert("RGB")
+    except Exception:
+        raise AIError("Не удалось открыть изображение. Отправьте фото в формате JPG или PNG.")
+    img.thumbnail((2200, 2200))
+    out = io.BytesIO()
+    img.save(out, format="JPEG", quality=88)
+    return out.getvalue(), "image/jpeg"
+
+
+async def transcribe_image(data: bytes, media_type: str) -> str:
+    if AI_PROVIDER == "mock":
+        raise AIError("В тестовом режиме без ИИ фото не распознаются. Отправьте файл PDF, DOCX, PPTX или TXT.")
+    data, media_type = _shrink_image(data, media_type)
+    parts = [{"type": "image", "data": data, "mime": media_type},
+             {"type": "text", "text": "Перепиши весь учебный текст с этого фото конспекта, страницы или слайда."}]
+    result = await _ask_json(OCR_SYSTEM, parts, _Transcript, "low")
+    return result.text.strip()
+
+
+async def transcribe_pdf(data: bytes, first_page: int, last_page: int) -> str:
+    """Распознаёт отсканированные страницы PDF (data — PDF только из этих страниц)."""
+    if AI_PROVIDER == "mock":
+        raise AIError("В тестовом режиме без ИИ сканы PDF не распознаются — нужен ключ Gemini или Claude.")
+    parts = [{"type": "file", "data": data, "mime": "application/pdf"},
+             {"type": "text", "text": f"Это страницы {first_page}–{last_page} отсканированного учебного документа. "
+                                      "Перепиши весь текст по порядку. Перед текстом каждой страницы "
+                                      "ставь строку «Страница N» с её номером в документе."}]
+    result = await _ask_json(OCR_SYSTEM, parts, _Transcript, "low")
+    return result.text.strip()
+
+
+# ---------- 2. Выделение тем из лекций ----------
+
+class _TopicOut(BaseModel):
+    title: str = Field(description="Короткое название темы, до 80 символов")
+    summary: str = Field(description="1–2 предложения: что входит в тему")
+    difficulty: int = Field(description="Сложность для студента: 1 — лёгкая, 2 — средняя, 3 — сложная")
+    chunk_ids: list[int] = Field(description="Номера фрагментов, где объясняется эта тема")
+
+
+class _TopicsOut(BaseModel):
+    topics: list[_TopicOut]
+
+
+TOPICS_SYSTEM = (
+    "Ты методист, который помогает студенту готовиться к экзамену. "
+    "Тебе дают материал курса, разбитый на пронумерованные фрагменты. "
+    "Выдели темы, которые студент должен выучить к экзамену, в том порядке, в каком они идут в материале. "
+    "Тема — это законченный кусок знаний, который можно проверить 3–5 вопросами "
+    "(обычно 3–12 тем на одну лекцию). Не выдумывай темы, которых нет в материале. "
+    "Для каждой темы укажи номера фрагментов, где она объясняется — только из переданных номеров. "
+    "Пропускай служебные части: титульные слайды, списки литературы, организационную информацию."
+)
+
+
+def _mock_topics(chunks: list[tuple[int, str]]) -> list[_TopicOut]:
+    """Без ИИ: каждые 2 фрагмента — тема, название — первые слова фрагмента."""
+    topics = []
+    for i in range(0, len(chunks), 2):
+        group = chunks[i:i + 2]
+        first_line = group[0][1].strip().split("\n")[0]
+        title = " ".join(first_line.split()[:7])[:80] or f"Тема {i // 2 + 1}"
+        topics.append(_TopicOut(title=title, summary="(тестовый режим) " + group[0][1][:120].replace("\n", " ") + "…",
+                                difficulty=(i // 2) % 3 + 1, chunk_ids=[cid for cid, _ in group]))
+    return topics
+
+
+async def extract_topics(chunks: list[tuple[int, str]], lang: str, syllabus_hint: str = "") -> list[_TopicOut]:
+    """chunks: список (id фрагмента, текст)."""
+    if AI_PROVIDER == "mock":
+        return _mock_topics(chunks)
+    numbered = "\n\n".join(f"[фрагмент {cid}]\n{text}" for cid, text in chunks)
+    prompt = (f"{syllabus_hint}\n\nМатериал курса:\n\n{numbered}\n\n"
+              f"Названия и описания тем пиши на {LANG_NAMES.get(lang, 'русском')} языке.")
+    result = await _ask_json(TOPICS_SYSTEM, _text(prompt), _TopicsOut, "medium")
+    valid_ids = {cid for cid, _ in chunks}
+    topics = []
+    for t in result.topics:
+        ids = [i for i in t.chunk_ids if i in valid_ids]
+        if not ids or not t.title.strip():
+            continue  # тема без опоры на материал — отбрасываем
+        t.chunk_ids = ids
+        t.difficulty = min(3, max(1, t.difficulty))
+        topics.append(t)
+    if not topics:
+        raise AIError("ИИ не нашёл в материале учебных тем. Проверьте, что файл содержит текст лекции.")
+    return topics
+
+
+# ---------- 4. Разбор готовых вопросов пользователя ----------
+
+class _ParsedQ(BaseModel):
+    question: str
+    options: list[str] = Field(description="Варианты ответа в исходном порядке, 2–5 штук")
+    correct_index: int = Field(description="Номер правильного варианта, с 0")
+    explanation: str = Field(description="Пояснение, если оно есть в тексте, иначе пустая строка")
+
+
+class _ParsedOut(BaseModel):
+    questions: list[_ParsedQ]
+
+
+PARSE_SYSTEM = (
+    "Ты переносишь готовые тестовые вопросы преподавателя в структурированный вид. "
+    "Извлеки КАЖДЫЙ вопрос с вариантами ответа и отметь правильный вариант так, как он указан в тексте "
+    "(звёздочка, плюс, жирный шрифт, строка «Ответ: …», ключ ответов в конце и т.п.). "
+    "Не придумывай вопросы, варианты или правильные ответы и не исправляй формулировки. "
+    "Если для вопроса в тексте нет правильного ответа или вариантов, пропусти его."
+)
+
+
+async def parse_questions(text: str) -> list:
+    """Готовые вопросы с ответами в любом формате → список вопросов.
+    В режиме mock (или если ИИ ничего не нашёл) работает простой разборщик quiz_parse."""
+    from .quiz_parse import ParsedQuestion, parse_simple
+    simple = parse_simple(text)
+    if AI_PROVIDER == "mock":
+        return simple
+    try:
+        result = await _ask_json(PARSE_SYSTEM, _text(f"Текст с вопросами:\n\n{text}"), _ParsedOut, "low")
+    except AIError:
+        if simple:
+            return simple
+        raise
+    parsed = [ParsedQuestion(q.question.strip(), [o.strip() for o in q.options], q.correct_index, q.explanation)
+              for q in result.questions
+              if 2 <= len(q.options) <= 5 and 0 <= q.correct_index < len(q.options) and q.question.strip()]
+    return parsed if len(parsed) >= len(simple) else simple
+
+
+# ---------- 3. Вопросы для теста ----------
+
+class _QuestionOut(BaseModel):
+    topic_id: int = Field(description="id темы, к которой относится вопрос")
+    question: str
+    options: list[str] = Field(description="Ровно 4 варианта ответа")
+    correct_index: int = Field(description="Номер правильного варианта: 0, 1, 2 или 3")
+    explanation: str = Field(description="Почему этот ответ верный, 1–3 предложения, опираясь на фрагмент")
+    source_chunk_id: int = Field(description="Номер фрагмента, из которого взят вопрос")
+
+
+class _QuizOut(BaseModel):
+    questions: list[_QuestionOut]
+
+
+QUIZ_SYSTEM = (
+    "Ты преподаватель, который составляет тест для самопроверки перед экзаменом. "
+    "Составляй вопросы ТОЛЬКО по переданным фрагментам лекций: всё, что нужно для ответа, "
+    "должно быть в этих фрагментах. Не используй знания вне материала. "
+    "Каждый вопрос — с 4 вариантами ответа, ровно один верный, неверные варианты правдоподобны. "
+    "Проверяй понимание, а не память на мелкие детали: определения, причины, сравнения, применение. "
+    "Не повторяй вопросы и не делай подсказок в формулировке. Распредели вопросы между темами поровну."
+)
+
+
+def _mock_questions(topics: list[dict], chunks: dict[int, str], n: int,
+                    topic_chunks: dict[int, list[int]]) -> list[_QuestionOut]:
+    """Без ИИ: вопрос «вставьте пропущенное слово» по предложению из лекции."""
+    words = sorted({w for txt in chunks.values() for w in re.findall(r"[A-Za-zА-Яа-яЁёӘәҒғҚқҢңӨөҰұҮүҺһІі]{6,}", txt)})
+    rnd = random.Random(n)
+    out = []
+    for k in range(n):
+        tp = topics[k % len(topics)]
+        cids = [c for c in topic_chunks.get(tp["id"], []) if c in chunks] or list(chunks)
+        cid = cids[k % len(cids)]
+        sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", chunks[cid]) if len(s.split()) >= 5]
+        sent = sentences[k % len(sentences)] if sentences else chunks[cid][:200]
+        candidates = re.findall(r"[A-Za-zА-Яа-яЁёӘәҒғҚқҢңӨөҰұҮүҺһІі]{6,}", sent)
+        answer = candidates[k % len(candidates)] if candidates else (words[0] if words else "ответ")
+        wrong = [w for w in words if w.lower() != answer.lower()]
+        rnd.shuffle(wrong)
+        options = (wrong[:3] + ["вариант"] * 3)[:3] + [answer]
+        rnd.shuffle(options)
+        out.append(_QuestionOut(
+            topic_id=tp["id"], question="(тестовый режим) Вставьте пропущенное слово: «"
+            + sent.replace(answer, "_____", 1)[:300] + "»",
+            options=options, correct_index=options.index(answer),
+            explanation=f"В лекции: «{sent[:200]}»", source_chunk_id=cid))
+    return out
+
+
+async def generate_questions(topics: list[dict], chunks: dict[int, str], n_questions: int,
+                             lang: str, topic_chunks: dict[int, list[int]] | None = None) -> list[_QuestionOut]:
+    """topics: [{id, title}], chunks: {id фрагмента: текст}, topic_chunks: {id темы: [id фрагментов]}."""
+    if AI_PROVIDER == "mock":
+        return _mock_questions(topics, chunks, n_questions, topic_chunks or {})
+    topics_txt = "\n".join(f"- id {t['id']}: {t['title']}" for t in topics)
+    chunks_txt = "\n\n".join(f"[фрагмент {cid}]\n{text}" for cid, text in chunks.items())
+    prompt = (f"Темы теста:\n{topics_txt}\n\nФрагменты лекций:\n\n{chunks_txt}\n\n"
+              f"Составь {n_questions} вопросов. Пиши на {LANG_NAMES.get(lang, 'русском')} языке.")
+    result = await _ask_json(QUIZ_SYSTEM, _text(prompt), _QuizOut, "medium")
+    topic_ids = {t["id"] for t in topics}
+    good = []
+    for q in result.questions:
+        if (len(q.options) == 4 and 0 <= q.correct_index < 4 and q.topic_id in topic_ids
+                and q.question.strip()):
+            if q.source_chunk_id not in chunks:
+                q.source_chunk_id = None
+            # Модели часто ставят верный ответ первым — перемешиваем варианты.
+            right = q.options[q.correct_index]
+            random.shuffle(q.options)
+            q.correct_index = q.options.index(right)
+            good.append(q)
+    if not good:
+        raise AIError("ИИ не смог составить вопросы по этим темам. Попробуйте ещё раз.")
+    return good[:n_questions]
