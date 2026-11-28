@@ -121,7 +121,7 @@ async function loadSubjects() {
       <span>${esc(s.title)}</span><span class="muted small">${s.days_left} дн.</span>
     </li>`).join("") || `<li class="muted">Пока пусто</li>`;
   ul.querySelectorAll("li[data-id]").forEach((li) => (li.onclick = () => openSubject(+li.dataset.id)));
-  $("#empty").hidden = state.subjects.length > 0;
+  $("#empty").hidden = state.subjects.length > 0 || !$("#profile").hidden;
 }
 
 $("#new-subject").onsubmit = async (e) => {
@@ -143,6 +143,8 @@ async function openSubject(id) {
   state.current = id;
   state.overview = await api(`/api/subjects/${id}`);
   document.querySelectorAll("#subjects li").forEach((li) => li.classList.toggle("active", +li.dataset.id === id));
+  $("#profile").hidden = true;
+  $("#profile-link").classList.remove("active");
   $("#empty").hidden = true;
   $("#subject").hidden = false;
   renderSubject();
@@ -206,6 +208,120 @@ function renderHistory(o) {
     : `<p class="muted">Тестов пока не было.</p>`;
   document.querySelectorAll("[data-review]").forEach((b) => (b.onclick = () => showReview(+b.dataset.review)));
 }
+
+// ---------- Профиль ----------
+
+const STATUS_COLORS = { good: "var(--good)", ok: "var(--ok)", weak: "var(--weak)", new: "var(--new)" };
+const pct = (x) => (x == null ? "—" : `${Math.round(x * 100)}%`);
+function initial(name) { return (name || "?").trim().charAt(0).toUpperCase() || "?"; }
+function plural(n, one, few, many) {
+  const m10 = n % 10, m100 = n % 100;
+  return m10 === 1 && m100 !== 11 ? one : m10 >= 2 && m10 <= 4 && (m100 < 12 || m100 > 14) ? few : many;
+}
+
+async function showProfile() {
+  const p = await api("/api/profile");
+  const s = p.stats;
+  document.querySelectorAll("#subjects li").forEach((li) => li.classList.remove("active"));
+  $("#profile-link").classList.add("active");
+  $("#subject").hidden = true;
+  $("#empty").hidden = true;
+  $("#profile").hidden = false;
+
+  const account = p.user.account === "test" ? "Тестовый доступ" : "Аккаунт Telegram";
+  const since = new Date(p.user.since + "T00:00:00").toLocaleDateString("ru-RU", { day: "numeric", month: "long", year: "numeric" });
+  const totalTopics = Object.values(p.topic_status).reduce((a, b) => a + b, 0);
+  const maxAct = Math.max(1, ...p.activity.map((a) => a.quizzes));
+
+  $("#profile").innerHTML = `
+    <section class="profile-head card">
+      <div class="avatar big-avatar">${esc(initial(p.user.name))}</div>
+      <div class="profile-id">
+        <h1>${esc(p.user.name || "Студент")}</h1>
+        <div class="muted">${account} · с нами с ${since} · язык ответов ИИ: ${p.user.lang === "kk" ? "қазақша" : "русский"}</div>
+      </div>
+      <div class="readiness">
+        <div class="readiness-num">${s.readiness}%</div>
+        <div class="muted small">общая готовность</div>
+      </div>
+    </section>
+
+    <section class="kpis">
+      ${[
+        ["Предметов", s.subjects],
+        ["Тем изучается", s.topics],
+        ["Тестов пройдено", s.quizzes],
+        ["Верных ответов", s.accuracy == null ? "—" : `${s.accuracy}%`, s.answered ? `${s.correct} из ${s.answered}` : "ещё нет ответов"],
+        ["Серия", `${s.streak} ${plural(s.streak, "день", "дня", "дней")}`, `активных дней: ${s.active_days}`],
+        ["Дней плана выполнено", `${s.plan_done} / ${s.plan_total}`],
+      ].map(([label, value, hint]) => `
+        <div class="kpi card"><div class="kpi-value">${value}</div><div class="muted small">${label}</div>
+        ${hint ? `<div class="muted small">${hint}</div>` : ""}</div>`).join("")}
+    </section>
+
+    <div class="profile-grid">
+      <section class="card">
+        <h2>Темы по готовности</h2>
+        ${totalTopics ? `
+          <div class="stack">${Object.entries(p.topic_status).filter(([, n]) => n).map(([k, n]) =>
+            `<span style="width:${(100 * n) / totalTopics}%;background:${STATUS_COLORS[k]}" title="${STATUS_NAMES[k]}: ${n}"></span>`).join("")}</div>
+          <div class="legend">${Object.entries(p.topic_status).map(([k, n]) =>
+            `<span><span class="dot" style="background:${STATUS_COLORS[k]}"></span>${STATUS_NAMES[k]}: <b>${n}</b></span>`).join("")}</div>`
+          : `<p class="muted">Тем пока нет — загрузите материалы в предмет.</p>`}
+      </section>
+
+      <section class="card">
+        <h2>Активность за 2 недели</h2>
+        <div class="activity">${p.activity.map((a) => `
+          <div class="act-col" title="${fmtDate(a.day)}: ${a.quizzes} ${plural(a.quizzes, "тест", "теста", "тестов")}">
+            <div class="act-bar ${a.quizzes ? "" : "zero"}" style="height:${a.quizzes ? 8 + (52 * a.quizzes) / maxAct : 4}px"></div>
+            <div class="act-label">${new Date(a.day + "T00:00:00").getDate()}</div>
+          </div>`).join("")}</div>
+        <div class="muted small">Столбик — число пройденных тестов за день</div>
+      </section>
+    </div>
+
+    <section class="card">
+      <h2>Прогресс по предметам</h2>
+      ${p.subjects.length ? `<div class="subj-rows">${p.subjects.map((x) => `
+        <button class="subj-row" data-open="${x.id}">
+          <div class="subj-main">
+            <div class="topic-title">${esc(x.title)}</div>
+            <div class="muted small">Экзамен ${fmtDate(x.exam_date)} · ${x.days_left >= 0 ? `осталось ${x.days_left} дн.` : "прошёл"}
+              · тем: ${x.topics} · выучено: ${x.good} · слабых: ${x.weak} · тестов: ${x.quizzes}
+              ${x.last_score != null ? ` · последний: ${pct(x.last_score)}` : ""}</div>
+            <div class="bar"><span style="width:${x.readiness}%"></span></div>
+          </div>
+          <div class="subj-ready"><b>${x.readiness}%</b><div class="muted small">план ${x.plan_done}/${x.plan_total}</div></div>
+        </button>`).join("")}</div>`
+        : `<p class="muted">Предметов пока нет. Добавьте первый слева.</p>`}
+    </section>
+
+    <div class="profile-grid">
+      <section class="card">
+        <h2>Что подтянуть</h2>
+        ${p.weak_topics.length ? `<ul class="plain-list">${p.weak_topics.map((t) => `
+          <li><span>${esc(t.title)}<br><span class="muted small">${esc(t.subject)}</span></span>
+          <b style="color:${t.mastery < 0.7 ? "var(--weak)" : "var(--ok)"}">${pct(t.mastery)}</b></li>`).join("")}</ul>`
+          : `<p class="muted">Слабых тем нет — или тесты ещё не пройдены.</p>`}
+      </section>
+
+      <section class="card">
+        <h2>Последние тесты</h2>
+        ${p.recent.length ? `<ul class="plain-list">${p.recent.map((q) => `
+          <li><span>${KIND_NAMES[q.kind] || q.kind} · ${esc(q.subject)}<br>
+            <span class="muted small">${new Date(q.finished_at).toLocaleString("ru-RU", { dateStyle: "short", timeStyle: "short" })} · ${q.correct}/${q.total}</span></span>
+          <span><b>${pct(q.score)}</b> <button class="btn ghost small" data-review="${q.id}">Разбор</button></span></li>`).join("")}</ul>`
+          : `<p class="muted">Тестов пока не было.</p>`}
+      </section>
+    </div>`;
+
+  $("#profile").querySelectorAll("[data-open]").forEach((b) => (b.onclick = () => openSubject(+b.dataset.open)));
+  $("#profile").querySelectorAll("[data-review]").forEach((b) => (b.onclick = () => showReview(+b.dataset.review)));
+}
+
+$("#open-profile").onclick = () => showProfile().catch((e) => toast(e.message));
+$("#profile-link").onclick = () => showProfile().catch((e) => toast(e.message));
 
 $("#upload").onsubmit = async (e) => {
   e.preventDefault();
@@ -306,7 +422,8 @@ async function showReview(quizId) {
 async function closeQuiz() {
   $("#quiz").hidden = true;
   state.quiz = null;
-  if (state.current) await openSubject(state.current);
+  if (!$("#profile").hidden) await showProfile();  // разбор открыт из профиля
+  else if (state.current) await openSubject(state.current);
 }
 $("#q-close").onclick = closeQuiz;
 
@@ -338,6 +455,7 @@ async function start() {
   $("#login").hidden = true;
   $("#app").hidden = false;
   $("#user-name").textContent = me.name;
+  $("#user-avatar").textContent = initial(me.name);
   $("#lang").value = me.lang;
   await loadSubjects();
   const id = me.current_subject_id && state.subjects.some((s) => s.id === me.current_subject_id)

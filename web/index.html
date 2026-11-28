@@ -38,12 +38,15 @@
           <option value="ru">Русский</option>
           <option value="kk">Қазақша</option>
         </select>
-        <span id="user-name" class="muted"></span>
+        <button id="open-profile" class="btn ghost small profile-btn" title="Профиль и прогресс">
+          <span id="user-avatar" class="avatar small-avatar"></span><span id="user-name"></span>
+        </button>
         <button id="logout" class="btn ghost small">Выйти</button>
       </div>
     </header>
 
     <aside class="sidebar">
+      <button id="profile-link" class="side-link">👤 Мой профиль</button>
       <h2>Предметы</h2>
       <ul id="subjects" class="subject-list"></ul>
       <form id="new-subject" class="new-subject">
@@ -56,6 +59,9 @@
     </aside>
 
     <main class="content">
+      <!-- Профиль: данные пользователя и прогресс по всем предметам -->
+      <div id="profile" hidden></div>
+
       <div id="empty" class="empty">
         <h2>Добавьте первый предмет</h2>
         <p class="muted">Укажите название и дату экзамена слева, затем загрузите лекции и силлабус.</p>
