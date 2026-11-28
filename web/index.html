@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ИИ-тренер к сессии</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <!-- Экран входа -->
+  <section id="login" class="login" hidden>
+    <div class="login-card">
+      <h1>ИИ-тренер к сессии</h1>
+      <p class="muted">План подготовки, тесты по вашим лекциям и карта готовности. Те же данные, что в Telegram-боте.</p>
+      <ol class="steps">
+        <li>Откройте нашего бота в Telegram.</li>
+        <li>Отправьте команду <code>/web</code>.</li>
+        <li>Перейдите по ссылке из ответа бота.</li>
+      </ol>
+      <div id="tg-widget"></div>
+      <form id="pass-login" class="pass-login" hidden>
+        <p class="muted small">Тестовый доступ для преподавателя</p>
+        <input name="login" placeholder="Логин" autocomplete="username" required>
+        <input name="password" type="password" placeholder="Пароль" autocomplete="current-password" required>
+        <button class="btn" type="submit">Войти</button>
+      </form>
+      <button id="dev-login" class="btn ghost" hidden>Войти как тестовый пользователь</button>
+      <p id="login-error" class="error" hidden></p>
+    </div>
+  </section>
+
+  <!-- Приложение -->
+  <div id="app" class="layout" hidden>
+    <header class="topbar">
+      <div class="brand">ИИ-тренер к сессии</div>
+      <div class="topbar-right">
+        <select id="lang" title="Язык ответов ИИ">
+          <option value="ru">Русский</option>
+          <option value="kk">Қазақша</option>
+        </select>
+        <span id="user-name" class="muted"></span>
+        <button id="logout" class="btn ghost small">Выйти</button>
+      </div>
+    </header>
+
+    <aside class="sidebar">
+      <h2>Предметы</h2>
+      <ul id="subjects" class="subject-list"></ul>
+      <form id="new-subject" class="new-subject">
+        <input name="title" placeholder="Название предмета" required maxlength="200">
+        <label class="muted small">Дата экзамена
+          <input name="exam_date" type="date" required>
+        </label>
+        <button class="btn" type="submit">Добавить предмет</button>
+      </form>
+    </aside>
+
+    <main class="content">
+      <div id="empty" class="empty">
+        <h2>Добавьте первый предмет</h2>
+        <p class="muted">Укажите название и дату экзамена слева, затем загрузите лекции и силлабус.</p>
+      </div>
+
+      <div id="subject" hidden>
+        <div class="subject-head">
+          <div>
+            <h1 id="s-title"></h1>
+            <p id="s-meta" class="muted"></p>
+          </div>
+          <div class="readiness">
+            <div class="readiness-num"><span id="s-ready">0</span>%</div>
+            <div class="muted small">готовность</div>
+          </div>
+        </div>
+
+        <div class="actions">
+          <button class="btn" data-quiz="daily">Тест на сегодня</button>
+          <button class="btn secondary" data-quiz="review">Повторить слабые темы</button>
+          <button class="btn secondary" data-quiz="final">Итоговый тест</button>
+          <button id="build-plan" class="btn ghost">Пересоставить план</button>
+        </div>
+
+        <nav class="tabs">
+          <button class="tab active" data-tab="plan">План</button>
+          <button class="tab" data-tab="map">Карта готовности</button>
+          <button class="tab" data-tab="materials">Материалы</button>
+          <button class="tab" data-tab="history">История тестов</button>
+        </nav>
+
+        <section id="tab-plan" class="tab-body"></section>
+        <section id="tab-map" class="tab-body" hidden></section>
+        <section id="tab-materials" class="tab-body" hidden>
+          <form id="upload" class="upload">
+            <input type="file" name="file" accept=".pdf,.docx,.pptx,.txt,.md,.jpg,.jpeg,.png,.webp" required>
+            <button class="btn" type="submit">Загрузить</button>
+          </form>
+          <p class="muted small">PDF, DOCX, PPTX, TXT или фото конспекта. ИИ выделит темы автоматически.</p>
+          <ul id="materials" class="plain-list"></ul>
+        </section>
+        <section id="tab-history" class="tab-body" hidden></section>
+      </div>
+    </main>
+  </div>
+
+  <!-- Тест -->
+  <div id="quiz" class="overlay" hidden>
+    <div class="quiz-card">
+      <div class="quiz-top">
+        <span id="q-progress" class="muted"></span>
+        <button id="q-close" class="btn ghost small">Закрыть</button>
+      </div>
+      <div id="q-body"></div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast" hidden></div>
+  <script src="/static/app.js"></script>
+</body>
+</html>
