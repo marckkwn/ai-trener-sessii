@@ -10,7 +10,7 @@ from aiogram.enums import ChatAction, ParseMode
 from aiogram.filters import Command, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import CallbackQuery, InlineKeyboardButton, Message
+from aiogram.types import CallbackQuery, InlineKeyboardButton, Message, WebAppInfo
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 from . import services as svc
@@ -37,10 +37,21 @@ def esc(s: str) -> str:
     return html.escape(s or "")
 
 
+# Telegram открывает Mini App только по https — на сервере (Render) это так,
+# а при локальном запуске (http://localhost) кнопка присылает ссылку для входа.
+WEBAPP_OK = WEB_APP_URL.startswith("https://")
+
+
+def _button(txt: str, data: str) -> InlineKeyboardButton:
+    if data == "web" and WEBAPP_OK:
+        return InlineKeyboardButton(text=txt, web_app=WebAppInfo(url=WEB_APP_URL + "/"))
+    return InlineKeyboardButton(text=txt, callback_data=data)
+
+
 def kb(*rows: list[tuple[str, str]]):
     b = InlineKeyboardBuilder()
     for row in rows:
-        b.row(*[InlineKeyboardButton(text=txt, callback_data=data) for txt, data in row])
+        b.row(*[_button(txt, data) for txt, data in row])
     return b.as_markup()
 
 
@@ -68,7 +79,7 @@ async def cb_lang(cb: CallbackQuery):
     lang = cb.data.split(":")[1]
     svc.set_lang(user.id, lang)
     await cb.answer()
-    await cb.message.answer(t("welcome", lang))
+    await cb.message.answer(t("welcome", lang), reply_markup=kb([(t("btn_web", lang), "web")]))
 
 
 # ---------- Предметы ----------
@@ -423,9 +434,11 @@ async def cmd_progress(msg: Message):
 
 
 async def send_web_link(msg: Message, user):
+    """Кнопка открывает сайт внутри Telegram с входом без пароля; ссылка — для обычного браузера."""
     token = svc.create_login_token(user.id)
-    await msg.answer(t("web_link", user.lang, url=f"{WEB_APP_URL}/login?token={token}"),
-                     disable_web_page_preview=True)
+    text = t("web_link", user.lang, url=f"{WEB_APP_URL}/login?token={token}")
+    markup = kb([(t("btn_web", user.lang), "web")]) if WEBAPP_OK else None
+    await msg.answer(text, reply_markup=markup, disable_web_page_preview=True)
 
 
 @router.message(Command("web"))
@@ -477,6 +490,16 @@ async def setup_commands(bot: Bot):
         await bot.set_my_commands([BotCommand(command=c, description=d) for c, d in cmds])
     except Exception:
         log.warning("cannot set bot commands")
+    # Кнопка «Сайт» слева от поля ввода: открывает веб-приложение прямо в Telegram
+    from aiogram.types import MenuButtonCommands, MenuButtonWebApp
+    try:
+        if WEBAPP_OK:
+            await bot.set_chat_menu_button(menu_button=MenuButtonWebApp(
+                text="Сайт", web_app=WebAppInfo(url=WEB_APP_URL + "/")))
+        else:
+            await bot.set_chat_menu_button(menu_button=MenuButtonCommands())
+    except Exception:
+        log.warning("cannot set menu button")
 
 
 def create_bot(token: str) -> tuple[Bot, Dispatcher]:

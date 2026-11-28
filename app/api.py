@@ -2,7 +2,9 @@
 import asyncio
 import hashlib
 import hmac
+import json
 import time
+from urllib.parse import parse_qsl
 from datetime import date
 
 from fastapi import Depends, FastAPI, File, HTTPException, Request, UploadFile
@@ -12,7 +14,7 @@ from pydantic import BaseModel
 
 from . import services as svc
 from .config import (BASE_DIR, DEMO_LOGIN, DEMO_PASSWORD, DEV_LOGIN, PASSWORD_LOGIN, SECRET_KEY,
-                     TELEGRAM_BOT_TOKEN, TELEGRAM_BOT_USERNAME)
+                     TELEGRAM_BOT_TOKEN, TELEGRAM_BOT_USERNAME, WEB_APP_URL)
 
 app = FastAPI(title="ИИ-тренер к сессии")
 WEB_DIR = BASE_DIR / "web"
@@ -26,14 +28,21 @@ def _sign(user_id: int) -> str:
     return f"{user_id}.{sig}"
 
 
+HTTPS = WEB_APP_URL.startswith("https://")
+
+
 def _login_response(user_id: int, redirect: bool = True):
-    resp = RedirectResponse("/", status_code=303) if redirect else JSONResponse({"ok": True})
-    resp.set_cookie(COOKIE, _sign(user_id), max_age=30 * 24 * 3600, httponly=True, samesite="lax")
+    sid = _sign(user_id)
+    resp = RedirectResponse("/", status_code=303) if redirect else JSONResponse({"ok": True, "sid": sid})
+    # На https cookie SameSite=None: сайт может открываться внутри Telegram (Mini App во фрейме).
+    resp.set_cookie(COOKIE, sid, max_age=30 * 24 * 3600, httponly=True,
+                    samesite="none" if HTTPS else "lax", secure=HTTPS)
     return resp
 
 
 def current_user_id(request: Request) -> int:
-    raw = request.cookies.get(COOKIE, "")
+    # Cookie или заголовок X-Session (если браузер внутри Telegram не сохраняет cookie)
+    raw = request.cookies.get(COOKIE, "") or request.headers.get("X-Session", "")
     uid, _, sig = raw.partition(".")
     if uid.isdigit() and hmac.compare_digest(_sign(int(uid)), raw) and svc.get_user(int(uid)):
         return int(uid)
@@ -90,6 +99,43 @@ def login_dev():
     return _login_response(user.id, redirect=False)
 
 
+class WebAppAuth(BaseModel):
+    init_data: str
+
+
+def check_webapp_init_data(init_data: str, bot_token: str, max_age: int = 86400) -> dict | None:
+    """Проверка подписи Telegram Mini App (core.telegram.org/bots/webapps#validating-data).
+    Возвращает данные пользователя или None."""
+    pairs = dict(parse_qsl(init_data, keep_blank_values=True))
+    received = pairs.pop("hash", "")
+    check = "\n".join(f"{k}={pairs[k]}" for k in sorted(pairs))
+    secret = hmac.new(b"WebAppData", bot_token.encode(), hashlib.sha256).digest()
+    expected = hmac.new(secret, check.encode(), hashlib.sha256).hexdigest()
+    if not received or not hmac.compare_digest(expected, received):
+        return None
+    if time.time() - int(pairs.get("auth_date", "0") or 0) > max_age:
+        return None
+    try:
+        user = json.loads(pairs.get("user", ""))
+        int(user["id"])
+    except (ValueError, KeyError, TypeError):
+        return None
+    return user
+
+
+@app.post("/api/auth/webapp")
+def login_by_webapp(data: WebAppAuth):
+    """Вход без пароля, когда сайт открыт кнопкой внутри Telegram-бота."""
+    if not TELEGRAM_BOT_TOKEN:
+        raise HTTPException(400, "Бот не настроен")
+    tg = check_webapp_init_data(data.init_data, TELEGRAM_BOT_TOKEN)
+    if not tg:
+        raise HTTPException(401, "Подпись Telegram не прошла проверку")
+    name = " ".join(x for x in (tg.get("first_name"), tg.get("last_name")) if x)
+    user = svc.get_or_create_user(int(tg["id"]), name)
+    return _login_response(user.id, redirect=False)
+
+
 class PasswordAuth(BaseModel):
     login: str
     password: str
@@ -112,7 +158,7 @@ async def login_by_password(data: PasswordAuth):
 @app.post("/api/logout")
 def logout():
     resp = JSONResponse({"ok": True})
-    resp.delete_cookie(COOKIE)
+    resp.delete_cookie(COOKIE, samesite="none" if HTTPS else "lax", secure=HTTPS)
     return resp
 
 
