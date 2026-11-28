@@ -405,6 +405,83 @@ def subject_overview(user_id: int, subject_id: int) -> dict:
     }
 
 
+def user_profile(user_id: int) -> dict:
+    """Профиль: данные пользователя и прогресс по всем предметам для страницы «Профиль»."""
+    today = date.today()
+    with SessionLocal() as s:
+        user = s.get(User, user_id)
+        subjects = list(s.scalars(select(Subject).where(Subject.user_id == user_id).order_by(Subject.exam_date)))
+        subj_ids = [x.id for x in subjects]
+        topics = list(s.scalars(select(Topic).where(Topic.subject_id.in_(subj_ids)))) if subj_ids else []
+        quizzes = list(s.scalars(select(Quiz).where(Quiz.subject_id.in_(subj_ids), Quiz.finished_at.is_not(None))
+                                 .order_by(Quiz.finished_at.desc()))) if subj_ids else []
+        questions = list(s.scalars(select(Question).where(Question.quiz_id.in_([q.id for q in quizzes]),
+                                                          Question.user_answer.is_not(None)))) if quizzes else []
+        plan_days = list(s.scalars(select(PlanDay).where(PlanDay.subject_id.in_(subj_ids)))) if subj_ids else []
+        n_materials = len(s.scalars(select(Material.id).where(Material.subject_id.in_(subj_ids))).all()) \
+            if subj_ids else 0
+
+    titles = {x.id: x.title for x in subjects}
+    per_quiz: dict[int, list[int]] = {}
+    for q in questions:
+        per_quiz.setdefault(q.quiz_id, []).append(1 if q.user_answer == q.correct else 0)
+    correct = sum(sum(v) for v in per_quiz.values())
+    answered = len(questions)
+
+    # Серия: сколько дней подряд (до сегодня или вчера) пользователь проходил тесты
+    days_with_tests = {q.finished_at.date() for q in quizzes}
+    streak, d = 0, today if today in days_with_tests else today - timedelta(days=1)
+    while d in days_with_tests:
+        streak, d = streak + 1, d - timedelta(days=1)
+
+    status_counts = {"good": 0, "ok": 0, "weak": 0, "new": 0}
+    for t in topics:
+        status_counts[topic_status(t)] += 1
+
+    subj_list = []
+    for x in subjects:
+        st = [t for t in topics if t.subject_id == x.id]
+        sq = [q for q in quizzes if q.subject_id == x.id]
+        sp = [p for p in plan_days if p.subject_id == x.id]
+        subj_list.append({
+            "id": x.id, "title": x.title, "exam_date": x.exam_date.isoformat(),
+            "days_left": (x.exam_date - today).days,
+            "readiness": round(100 * sum(t.mastery or 0 for t in st) / len(st)) if st else 0,
+            "topics": len(st),
+            "good": sum(topic_status(t) == "good" for t in st),
+            "weak": sum(topic_status(t) == "weak" for t in st),
+            "quizzes": len(sq),
+            "last_score": sq[0].score if sq else None,
+            "plan_done": sum(p.done for p in sp), "plan_total": len(sp),
+        })
+
+    weak = sorted((t for t in topics if t.mastery is not None and topic_status(t) in ("weak", "ok")),
+                  key=lambda t: t.mastery)[:8]
+    return {
+        "user": {"name": user.name, "lang": user.lang,
+                 "account": "test" if user.tg_id < 0 else "telegram",
+                 "since": user.created_at.date().isoformat()},
+        "stats": {
+            "subjects": len(subjects), "topics": len(topics), "materials": n_materials,
+            "quizzes": len(quizzes), "answered": answered, "correct": correct,
+            "accuracy": round(100 * correct / answered) if answered else None,
+            "readiness": round(sum(x["readiness"] for x in subj_list) / len(subj_list)) if subj_list else 0,
+            "streak": streak, "active_days": len(days_with_tests),
+            "plan_done": sum(p.done for p in plan_days), "plan_total": len(plan_days),
+        },
+        "topic_status": status_counts,
+        "subjects": subj_list,
+        "activity": [{"day": (today - timedelta(days=i)).isoformat(),
+                      "quizzes": sum(1 for q in quizzes if q.finished_at.date() == today - timedelta(days=i))}
+                     for i in range(13, -1, -1)],
+        "weak_topics": [{"title": t.title, "subject": titles.get(t.subject_id, ""),
+                         "mastery": t.mastery} for t in weak],
+        "recent": [{"id": q.id, "kind": q.kind, "subject": titles.get(q.subject_id, ""), "score": q.score,
+                    "correct": sum(per_quiz.get(q.id, [])), "total": len(per_quiz.get(q.id, [])),
+                    "finished_at": q.finished_at.isoformat()} for q in quizzes[:10]],
+    }
+
+
 # ---------- Викторины для Quizizz ----------
 
 def create_victorina(user_id: int, title: str, subject_id: int | None = None) -> Victorina:

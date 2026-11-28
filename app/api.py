@@ -189,6 +189,11 @@ def me(uid: int = Depends(current_user_id)):
     return {"id": u.id, "name": u.name, "lang": u.lang, "current_subject_id": u.current_subject_id}
 
 
+@app.get("/api/profile")
+def profile(uid: int = Depends(current_user_id)):
+    return svc.user_profile(uid)
+
+
 class LangIn(BaseModel):
     lang: str
 
