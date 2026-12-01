@@ -23,13 +23,14 @@ async def run() -> None:
         log.warning("Тестовый режим без ИИ: темы и вопросы шаблонные. "
                     "Для настоящего ИИ впишите ANTHROPIC_API_KEY или GEMINI_API_KEY в .env.")
 
-    if PASSWORD_LOGIN:
-        # Готовим демо-предмет заранее, чтобы первый вход преподавателя был быстрым
-        from app.demo import ensure_demo_user
-        asyncio.create_task(ensure_demo_user())
-
     server = uvicorn.Server(uvicorn.Config(app, host="0.0.0.0", port=PORT, log_level="info"))
     tasks = [asyncio.create_task(server.serve())]
+
+    if PASSWORD_LOGIN:
+        # Готовим демо-предмет заранее, чтобы первый вход преподавателя был быстрым,
+        # и следим, чтобы дата демо-экзамена не прошла
+        from app.demo import demo_loop
+        tasks.append(asyncio.create_task(demo_loop()))
 
     if TELEGRAM_BOT_TOKEN:
         from app.bot import create_bot, reminder_loop, setup_commands
