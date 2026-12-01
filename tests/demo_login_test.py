@@ -58,5 +58,79 @@ c.post("/api/logout")
 c.post("/api/auth/password", json={"login": "teacher", "password": "test-pass-123"})
 assert len(c.get("/api/subjects").json()) == 1
 
+# Дата демо-экзамена не проходит: переносится на 10 дней вперёд, план строится заново
+from datetime import date, timedelta  # noqa: E402
+
+from app.db import SessionLocal, Subject  # noqa: E402
+from app.demo import refresh_demo_exam  # noqa: E402
+
+sid, today = subjects[0]["id"], date.today()
+
+
+def set_exam(subject_id, days):
+    with SessionLocal() as s:
+        s.get(Subject, subject_id).exam_date = today + timedelta(days=days)
+        s.commit()
+
+
+own = c.post("/api/subjects", json={"title": "Свой предмет", "exam_date": str(today + timedelta(days=1))}).json()["id"]
+for days in (2, 0, -20):
+    set_exam(sid, days)
+    if days <= 0:  # та самая ошибка: экзамен уже прошёл, план не пересоставить
+        assert c.post(f"/api/subjects/{sid}/plan").status_code == 400
+    assert refresh_demo_exam(me["id"]) is True
+    ov2 = c.get(f"/api/subjects/{sid}").json()
+    assert ov2["days_left"] == 10, ov2["days_left"]
+    assert ov2["plan"][-1]["kind"] == "final" and ov2["plan"][-1]["day"] == str(today + timedelta(days=9))
+    assert sum(d["kind"] == "final" for d in ov2["plan"]) == 1
+    assert len(ov2["topics"]) == len(ov["topics"]) and len(ov2["quizzes"]) == 1, "темы и тесты должны сохраниться"
+    assert c.post(f"/api/subjects/{sid}/plan").status_code == 200
+
+set_exam(sid, 3)  # времени достаточно — дата не меняется
+assert refresh_demo_exam(me["id"]) is False
+assert c.get(f"/api/subjects/{sid}").json()["days_left"] == 3
+assert c.get(f"/api/subjects/{own}").json()["days_left"] == 1, "другие предметы не меняются"
+
+set_exam(sid, -1)  # вход преподавателя тоже обновляет дату
+c.post("/api/auth/password", json={"login": "teacher", "password": "test-pass-123"})
+assert c.get(f"/api/subjects/{sid}").json()["days_left"] == 10
+
+# Фоновая проверка: обновляет дату без входа и продолжает работать после ошибки
+import asyncio  # noqa: E402
+
+from app import demo  # noqa: E402
+
+set_exam(sid, 5)
+ticks = 0
+real_refresh = demo.refresh_demo_exam
+
+
+class StopLoop(BaseException):
+    pass
+
+
+async def fake_sleep(_):
+    global ticks
+    ticks += 1
+    if ticks == 1:
+        demo.refresh_demo_exam = lambda _uid: 1 / 0  # сбой базы в первый час
+    elif ticks == 2:
+        demo.refresh_demo_exam = real_refresh
+        set_exam(sid, -1)
+    else:
+        raise StopLoop
+
+
+real_sleep, demo.asyncio.sleep = asyncio.sleep, fake_sleep
+demo.log.disabled = True  # ожидаемая ошибка не должна засорять вывод
+try:
+    asyncio.run(demo.demo_loop())
+except StopLoop:
+    pass
+finally:
+    demo.asyncio.sleep = real_sleep
+    demo.log.disabled = False
+assert ticks == 3 and c.get(f"/api/subjects/{sid}").json()["days_left"] == 10
+
 print(f"Вошёл как: {me['name']}; тем: {len(ov['topics'])}, дней плана: {len(ov['plan'])}")
 print("ТЕСТОВЫЙ ВХОД РАБОТАЕТ")
