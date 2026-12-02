@@ -146,7 +146,16 @@ async def new_format(cb: CallbackQuery, state: FSMContext):
 
 @router.message(Command("format"))
 async def cmd_format(msg: Message):
-    user = _user(msg)
+    await show_format_menu(msg, _user(msg))
+
+
+@router.callback_query(F.data == "fmtmenu")
+async def cb_format_menu(cb: CallbackQuery):
+    await cb.answer()
+    await show_format_menu(cb.message, _user(cb))
+
+
+async def show_format_menu(msg: Message, user):
     subj = svc.current_subject(user.id)
     if not subj:
         await msg.answer(t("no_subject", user.lang))
@@ -196,7 +205,10 @@ async def cb_subject(cb: CallbackQuery):
         return
     svc.set_current_subject(user.id, subj.id)
     await cb.answer()
-    await cb.message.answer(t("subject_selected", user.lang, title=esc(subj.title)))
+    await cb.message.answer(t("subject_selected", user.lang, title=esc(subj.title)) + "\n"
+                            + t("format_is", user.lang, fmt=t(f"fmt_{subj.exam_format or 'test'}", user.lang)),
+                            reply_markup=kb([(t("btn_format", user.lang), "fmtmenu")],
+                                            [(t("btn_test", user.lang), "quiz:daily")]))
 
 
 # ---------- Загрузка материалов ----------
@@ -399,7 +411,8 @@ async def ask_count(msg: Message, user, kind: str):
     counts = sorted({5, 10, 15, 20, default})
     key = "count_oral" if subj.exam_format == "oral" else "count_test"
     await msg.answer(t(key, user.lang, kind=t(f"kind_{kind}", user.lang), d=default),
-                     reply_markup=kb([((f"• {n} •" if n == default else str(n)), f"qn:{kind}:{n}") for n in counts]))
+                     reply_markup=kb([((f"• {n} •" if n == default else str(n)), f"qn:{kind}:{n}") for n in counts],
+                                     [(t("btn_format", user.lang), "fmtmenu")]))
 
 
 async def start_quiz(msg: Message, user, kind: str, bot: Bot, state: FSMContext, n: int | None = None):
