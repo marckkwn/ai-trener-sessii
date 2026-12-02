@@ -3,7 +3,7 @@
 import secrets
 from datetime import date, datetime, timedelta
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 
 from . import ai
 from .config import MAX_MATERIAL_CHARS
@@ -51,19 +51,33 @@ def set_current_subject(user_id: int, subject_id: int) -> None:
         s.commit()
 
 
-def create_subject(user_id: int, title: str, exam_date: date) -> Subject:
+EXAM_FORMATS = ("test", "oral")
+
+
+def create_subject(user_id: int, title: str, exam_date: date, exam_format: str = "test") -> Subject:
     title = title.strip()[:200]
     if not title:
         raise UserError("Название предмета не может быть пустым.")
     if exam_date <= date.today():
         raise UserError("Дата экзамена должна быть в будущем.")
+    if exam_format not in EXAM_FORMATS:
+        raise UserError("Неизвестный формат экзамена.")
     with SessionLocal() as s:
-        subj = Subject(user_id=user_id, title=title, exam_date=exam_date)
+        subj = Subject(user_id=user_id, title=title, exam_date=exam_date, exam_format=exam_format)
         s.add(subj)
         s.flush()
         s.get(User, user_id).current_subject_id = subj.id
         s.commit()
         return subj
+
+
+def set_exam_format(user_id: int, subject_id: int, exam_format: str) -> None:
+    get_subject(user_id, subject_id)
+    if exam_format not in EXAM_FORMATS:
+        raise UserError("Неизвестный формат экзамена.")
+    with SessionLocal() as s:
+        s.get(Subject, subject_id).exam_format = exam_format
+        s.commit()
 
 
 def list_subjects(user_id: int) -> list[Subject]:
@@ -250,39 +264,65 @@ def _gather_chunks(topics: list[Topic], budget: int = 60000) -> dict[int, str]:
     return chunks
 
 
-async def create_quiz(user_id: int, subject_id: int, kind: str = "daily") -> Quiz:
-    """kind: daily — темы дня и повторение; review — только слабые темы; final — весь курс."""
-    get_subject(user_id, subject_id)
+QUIZ_KINDS = ("daily", "extra", "review", "final")
+DEFAULT_N = {"daily": 10, "extra": 10, "review": 10, "final": 15}
+MIN_N, MAX_N = 3, 30
+
+
+def _asked_before(subject_id: int, topic_ids: set[int]) -> list[str]:
+    """Тексты вопросов, которые уже задавались по этим темам (чтобы «Пройти ещё» не повторял их)."""
+    with SessionLocal() as s:
+        rows = s.execute(select(Question.text, Question.topic_id).join(Quiz, Question.quiz_id == Quiz.id)
+                         .where(Quiz.subject_id == subject_id).order_by(Question.id.desc()).limit(300)).all()
+    return [txt for txt, tid in rows if tid in topic_ids][:40][::-1]
+
+
+async def create_quiz(user_id: int, subject_id: int, kind: str = "daily", n: int | None = None) -> Quiz:
+    """kind: daily — темы дня и повторение; extra — «Пройти ещё»: новые вопросы по темам дня и слабым темам;
+    review — только слабые темы; final — весь курс. n — сколько вопросов (по умолчанию 10, итоговый — 15).
+    Если у предмета устный зачёт, все вопросы открытые."""
+    if kind not in QUIZ_KINDS:
+        raise UserError("Неизвестный тип теста.")
+    subj = get_subject(user_id, subject_id)
     user = get_user(user_id)
     all_topics = topics_of(subject_id)
     if not all_topics:
         raise UserError("Сначала загрузите материалы курса.")
     by_id = {t.id: t for t in all_topics}
+    n = max(MIN_N, min(MAX_N, int(n or DEFAULT_N[kind])))
+    day = today_day(subject_id)
+    avoid: list[str] = []
 
-    if kind == "final":
+    if kind == "final" or (kind == "daily" and day and day.kind == "final"):
+        kind = "final"
         ordered = sorted(all_topics, key=lambda t: (t.mastery if t.mastery is not None else -1))
-        chosen = ordered[:10]
-        n = 15
+        chosen = ordered[:max(10, n // 2)]
     elif kind == "review":
         chosen = [t for t in all_topics if t.mastery is not None and t.mastery < WEAK]
         if not chosen:
             raise UserError("Слабых тем пока нет — пройдите тест по темам дня.")
-        n = min(12, max(5, 3 * len(chosen)))
     else:
-        day = today_day(subject_id)
-        if day and day.kind == "final":
-            return await create_quiz(user_id, subject_id, "final")
         ids = (day.topic_ids + day.review_topic_ids) if day else []
         chosen = [by_id[i] for i in dict.fromkeys(ids) if i in by_id]
+        if kind == "extra":
+            # Темы дня + слабые и ещё не проверенные, чтобы было из чего составить новые вопросы
+            extra = [t for t in all_topics if t not in chosen and (t.mastery is None or t.mastery < MASTERED)]
+            chosen = (chosen + extra)[:max(3, len(chosen), n // 2)] or all_topics[:max(3, n // 2)]
+            avoid = _asked_before(subject_id, {t.id for t in chosen})
         if not chosen:  # плана нет или на сегодня пусто — берём ещё не проверенные темы
             chosen = [t for t in all_topics if t.mastery is None][:3] or all_topics[:3]
-        n = min(12, max(5, 3 * len(chosen)))
 
+    oral = subj.exam_format == "oral"
     chunks = _gather_chunks(chosen)
+    topics_arg = [{"id": t.id, "title": t.title} for t in chosen]
+    topic_chunks = {t.id: list(t.chunk_ids) for t in chosen}
     try:
-        generated = await ai.generate_questions([{"id": t.id, "title": t.title} for t in chosen],
-                                                chunks, n, user.lang,
-                                                topic_chunks={t.id: list(t.chunk_ids) for t in chosen})
+        if oral:
+            generated = await ai.generate_open_questions(topics_arg, chunks, n, user.lang,
+                                                         topic_chunks=topic_chunks, avoid=avoid)
+        else:
+            generated = await ai.generate_questions(topics_arg, chunks, n, user.lang,
+                                                    topic_chunks=topic_chunks, avoid=avoid)
     except ai.AIError as e:
         raise UserError(str(e))
 
@@ -290,9 +330,14 @@ async def create_quiz(user_id: int, subject_id: int, kind: str = "daily") -> Qui
         quiz = Quiz(subject_id=subject_id, kind=kind)
         s.add(quiz)
         s.flush()
-        s.add_all(Question(quiz_id=quiz.id, position=i, topic_id=q.topic_id, text=q.question,
-                           options=q.options, correct=q.correct_index, explanation=q.explanation,
-                           source_chunk_id=q.source_chunk_id) for i, q in enumerate(generated))
+        if oral:
+            s.add_all(Question(quiz_id=quiz.id, position=i, topic_id=q.topic_id, text=q.question, kind="open",
+                               options=[], correct=-1, explanation=q.reference_answer,
+                               source_chunk_id=q.source_chunk_id) for i, q in enumerate(generated))
+        else:
+            s.add_all(Question(quiz_id=quiz.id, position=i, topic_id=q.topic_id, text=q.question,
+                               options=q.options, correct=q.correct_index, explanation=q.explanation,
+                               source_chunk_id=q.source_chunk_id) for i, q in enumerate(generated))
         s.commit()
         quiz_id = quiz.id
     return get_quiz(user_id, quiz_id)  # с загруженными вопросами
@@ -314,10 +359,62 @@ def answer_question(user_id: int, question_id: int, answer: int) -> Question:
             raise UserError("Вопрос не найден.")
         if q.quiz.finished_at:
             raise UserError("Этот тест уже завершён.")
+        if q.kind == "open":
+            raise UserError("На этот вопрос нужно ответить своими словами.")
         if q.user_answer is None:
             q.user_answer = int(answer)
             s.commit()
         return q
+
+
+def _open_question(user_id: int, question_id: int) -> tuple[Question, str]:
+    """Открытый вопрос и текст лекции для его проверки."""
+    with SessionLocal() as s:
+        q = s.get(Question, question_id)
+        if not q or q.quiz.subject.user_id != user_id:
+            raise UserError("Вопрос не найден.")
+        if q.kind != "open":
+            raise UserError("Это вопрос с вариантами ответа.")
+        if q.quiz.finished_at:
+            raise UserError("Этот тест уже завершён.")
+    return q, chunk_text(q.source_chunk_id) if q.source_chunk_id else ""
+
+
+async def answer_open(user_id: int, question_id: int, text: str) -> Question:
+    """Ответ своими словами (или расшифровка голосового) → ИИ сверяет с лекцией и ставит оценку 0..1."""
+    text = (text or "").strip()[:8000]
+    if not text:
+        raise UserError("Ответ пустой. Напишите ответ или запишите голосовое.")
+    q, lecture = _open_question(user_id, question_id)
+    if q.score is not None:
+        return q  # уже оценён (повторное нажатие)
+    user = get_user(user_id)
+    try:
+        grade = await ai.grade_open_answer(q.text, q.explanation, lecture, text, user.lang)
+    except ai.AIError as e:
+        raise UserError(str(e))
+    with SessionLocal() as s:
+        q = s.get(Question, question_id)
+        if q.score is None:
+            q.user_text = text
+            q.score = round(grade.score / 100, 3)
+            q.feedback = grade.feedback
+            s.commit()
+        return q
+
+
+async def answer_voice(user_id: int, question_id: int, data: bytes, mime: str) -> tuple[Question, str]:
+    """Голосовой ответ: расшифровка → оценка. Возвращает (вопрос, расшифровка)."""
+    _open_question(user_id, question_id)
+    if not data:
+        raise UserError("Голосовое пустое — запишите ещё раз.")
+    try:
+        transcript = await ai.transcribe_audio(data, mime or "audio/ogg")
+    except ai.AIError as e:
+        raise UserError(str(e))
+    if not transcript:
+        raise UserError("Не расслышал ответ — запишите голосовое ещё раз или напишите текстом.")
+    return await answer_open(user_id, question_id, transcript), transcript
 
 
 def finish_quiz(user_id: int, quiz_id: int) -> dict:
@@ -326,10 +423,10 @@ def finish_quiz(user_id: int, quiz_id: int) -> dict:
         quiz = s.get(Quiz, quiz_id)
         if not quiz or quiz.subject.user_id != user_id:
             raise UserError("Тест не найден.")
-        answered = [q for q in quiz.questions if q.user_answer is not None]
-        per_topic: dict[int, list[int]] = {}
+        answered = [q for q in quiz.questions if q.answered]
+        per_topic: dict[int, list[float]] = {}
         for q in answered:
-            per_topic.setdefault(q.topic_id, []).append(1 if q.user_answer == q.correct else 0)
+            per_topic.setdefault(q.topic_id, []).append(q.mark)
 
         if not quiz.finished_at:
             for topic_id, marks in per_topic.items():
@@ -357,12 +454,20 @@ def finish_quiz(user_id: int, quiz_id: int) -> dict:
         topics = {t.id: t for t in s.scalars(select(Topic).where(Topic.id.in_(per_topic.keys())))}
         return {
             "score": quiz.score,
-            "correct": sum(sum(m) for m in per_topic.values()),
+            "kind": quiz.kind,
+            "open": any(q.kind == "open" for q in quiz.questions),
+            "correct": _num(sum(sum(m) for m in per_topic.values())),
             "total": len(answered),
             "topics": [{"id": tid, "title": topics[tid].title if tid in topics else "?",
-                        "correct": sum(m), "total": len(m), "weak": sum(m) / len(m) < WEAK}
+                        "correct": _num(sum(m)), "total": len(m), "weak": sum(m) / len(m) < WEAK}
                        for tid, m in per_topic.items()],
         }
+
+
+def _num(x: float) -> float | int:
+    """7.0 → 7, 6.55 → 6.6 (баллы за открытые ответы бывают дробными)."""
+    x = round(x, 1)
+    return int(x) if x == int(x) else x
 
 
 # ---------- Прогресс ----------
@@ -391,6 +496,7 @@ def subject_overview(user_id: int, subject_id: int) -> dict:
     readiness = round(100 * sum(t.mastery for t in tested) / len(topics)) if topics else 0
     return {
         "id": subj.id, "title": subj.title, "exam_date": subj.exam_date.isoformat(),
+        "exam_format": subj.exam_format or "test",
         "days_left": (subj.exam_date - date.today()).days,
         "readiness": readiness,
         "topics": [{"id": t.id, "title": t.title, "summary": t.summary, "difficulty": t.difficulty,
@@ -415,17 +521,18 @@ def user_profile(user_id: int) -> dict:
         topics = list(s.scalars(select(Topic).where(Topic.subject_id.in_(subj_ids)))) if subj_ids else []
         quizzes = list(s.scalars(select(Quiz).where(Quiz.subject_id.in_(subj_ids), Quiz.finished_at.is_not(None))
                                  .order_by(Quiz.finished_at.desc()))) if subj_ids else []
-        questions = list(s.scalars(select(Question).where(Question.quiz_id.in_([q.id for q in quizzes]),
-                                                          Question.user_answer.is_not(None)))) if quizzes else []
+        questions = list(s.scalars(select(Question).where(
+            Question.quiz_id.in_([q.id for q in quizzes]),
+            or_(Question.user_answer.is_not(None), Question.score.is_not(None))))) if quizzes else []
         plan_days = list(s.scalars(select(PlanDay).where(PlanDay.subject_id.in_(subj_ids)))) if subj_ids else []
         n_materials = len(s.scalars(select(Material.id).where(Material.subject_id.in_(subj_ids))).all()) \
             if subj_ids else 0
 
     titles = {x.id: x.title for x in subjects}
-    per_quiz: dict[int, list[int]] = {}
+    per_quiz: dict[int, list[float]] = {}
     for q in questions:
-        per_quiz.setdefault(q.quiz_id, []).append(1 if q.user_answer == q.correct else 0)
-    correct = sum(sum(v) for v in per_quiz.values())
+        per_quiz.setdefault(q.quiz_id, []).append(q.mark)
+    correct = _num(sum(sum(v) for v in per_quiz.values()))
     answered = len(questions)
 
     # Серия: сколько дней подряд (до сегодня или вчера) пользователь проходил тесты
@@ -477,7 +584,7 @@ def user_profile(user_id: int) -> dict:
         "weak_topics": [{"title": t.title, "subject": titles.get(t.subject_id, ""),
                          "mastery": t.mastery} for t in weak],
         "recent": [{"id": q.id, "kind": q.kind, "subject": titles.get(q.subject_id, ""), "score": q.score,
-                    "correct": sum(per_quiz.get(q.id, [])), "total": len(per_quiz.get(q.id, [])),
+                    "correct": _num(sum(per_quiz.get(q.id, []))), "total": len(per_quiz.get(q.id, [])),
                     "finished_at": q.finished_at.isoformat()} for q in quizzes[:10]],
     }
 

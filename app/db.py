@@ -50,6 +50,9 @@ class Subject(Base):
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
     title: Mapped[str] = mapped_column(String(200))
     exam_date: Mapped[date] = mapped_column(Date)
+    # Формат экзамена: test — тест с вариантами; oral — устный зачёт (открытые вопросы,
+    # студент отвечает текстом или голосом, ИИ оценивает ответ по лекциям)
+    exam_format: Mapped[str] = mapped_column(String(10), default="test")
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
     user: Mapped[User] = relationship(back_populates="subjects")
     materials: Mapped[list["Material"]] = relationship(back_populates="subject", cascade="all, delete-orphan")
@@ -112,7 +115,7 @@ class Quiz(Base):
     __tablename__ = "quizzes"
     id: Mapped[int] = mapped_column(primary_key=True)
     subject_id: Mapped[int] = mapped_column(ForeignKey("subjects.id"), index=True)
-    kind: Mapped[str] = mapped_column(String(10), default="daily")  # daily | review | final
+    kind: Mapped[str] = mapped_column(String(10), default="daily")  # daily | extra | review | final
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     score: Mapped[float | None] = mapped_column(Float, nullable=True)
@@ -130,10 +133,27 @@ class Question(Base):
     text: Mapped[str] = mapped_column(Text)
     options: Mapped[list] = mapped_column(JSON)
     correct: Mapped[int] = mapped_column(Integer)
+    # Для вопроса с вариантами — пояснение; для открытого — эталонный ответ
     explanation: Mapped[str] = mapped_column(Text, default="")
     source_chunk_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     user_answer: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # choice — вопрос с вариантами; open — открытый вопрос (устный зачёт)
+    kind: Mapped[str] = mapped_column(String(10), default="choice")
+    user_text: Mapped[str | None] = mapped_column(Text, nullable=True)   # ответ студента (текст или расшифровка голоса)
+    score: Mapped[float | None] = mapped_column(Float, nullable=True)    # оценка ИИ открытого ответа, 0..1
+    feedback: Mapped[str] = mapped_column(Text, default="")              # комментарий ИИ к открытому ответу
     quiz: Mapped[Quiz] = relationship(back_populates="questions")
+
+    @property
+    def answered(self) -> bool:
+        return self.score is not None if self.kind == "open" else self.user_answer is not None
+
+    @property
+    def mark(self) -> float:
+        """Доля балла за вопрос: 0/1 для вопроса с вариантами, 0..1 для открытого."""
+        if self.kind == "open":
+            return self.score or 0.0
+        return 1.0 if self.user_answer == self.correct else 0.0
 
 
 class Victorina(Base):
@@ -172,5 +192,28 @@ class LoginToken(Base):
     expires_at: Mapped[datetime] = mapped_column(DateTime)
 
 
+def _add_missing_columns() -> None:
+    """create_all не меняет существующие таблицы — новые столбцы добавляем сами (SQLite и PostgreSQL)."""
+    from sqlalchemy import inspect, text
+    insp = inspect(engine)
+    with engine.begin() as conn:
+        for table in Base.metadata.sorted_tables:
+            if not insp.has_table(table.name):
+                continue
+            existing = {c["name"] for c in insp.get_columns(table.name)}
+            for col in table.columns:
+                if col.name in existing:
+                    continue
+                ddl_type = col.type.compile(dialect=engine.dialect)
+                default = col.default.arg if col.default is not None and not callable(col.default.arg) else None
+                sql = f'ALTER TABLE {table.name} ADD COLUMN {col.name} {ddl_type}'
+                if isinstance(default, str):
+                    sql += " DEFAULT '" + default.replace("'", "''") + "'"
+                elif isinstance(default, (int, float)) and not isinstance(default, bool):
+                    sql += f" DEFAULT {default}"
+                conn.execute(text(sql))
+
+
 def init_db() -> None:
     Base.metadata.create_all(engine)
+    _add_missing_columns()

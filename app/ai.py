@@ -370,14 +370,23 @@ def _mock_questions(topics: list[dict], chunks: dict[int, str], n: int,
     return out
 
 
+def _avoid_txt(avoid: list[str] | None) -> str:
+    if not avoid:
+        return ""
+    lines = "\n".join(f"- {q[:200]}" for q in avoid[-40:])
+    return f"\n\nЭти вопросы студент уже проходил — не повторяй их и не перефразируй, спроси о другом:\n{lines}"
+
+
 async def generate_questions(topics: list[dict], chunks: dict[int, str], n_questions: int,
-                             lang: str, topic_chunks: dict[int, list[int]] | None = None) -> list[_QuestionOut]:
-    """topics: [{id, title}], chunks: {id фрагмента: текст}, topic_chunks: {id темы: [id фрагментов]}."""
+                             lang: str, topic_chunks: dict[int, list[int]] | None = None,
+                             avoid: list[str] | None = None) -> list[_QuestionOut]:
+    """topics: [{id, title}], chunks: {id фрагмента: текст}, topic_chunks: {id темы: [id фрагментов]}.
+    avoid — тексты уже заданных вопросов (для «Пройти ещё»)."""
     if AI_PROVIDER == "mock":
-        return _mock_questions(topics, chunks, n_questions, topic_chunks or {})
+        return _mock_questions(topics, chunks, n_questions + len(avoid or []), topic_chunks or {})[-n_questions:]
     topics_txt = "\n".join(f"- id {t['id']}: {t['title']}" for t in topics)
     chunks_txt = "\n\n".join(f"[фрагмент {cid}]\n{text}" for cid, text in chunks.items())
-    prompt = (f"Темы теста:\n{topics_txt}\n\nФрагменты лекций:\n\n{chunks_txt}\n\n"
+    prompt = (f"Темы теста:\n{topics_txt}\n\nФрагменты лекций:\n\n{chunks_txt}{_avoid_txt(avoid)}\n\n"
               f"Составь {n_questions} вопросов. Пиши на {LANG_NAMES.get(lang, 'русском')} языке.")
     result = await _ask_json(QUIZ_SYSTEM, _text(prompt), _QuizOut, "medium")
     topic_ids = {t["id"] for t in topics}
@@ -395,3 +404,126 @@ async def generate_questions(topics: list[dict], chunks: dict[int, str], n_quest
     if not good:
         raise AIError("ИИ не смог составить вопросы по этим темам. Попробуйте ещё раз.")
     return good[:n_questions]
+
+
+# ---------- 5. Устный зачёт: открытые вопросы, оценка ответа, расшифровка голоса ----------
+
+class _OpenQOut(BaseModel):
+    topic_id: int = Field(description="id темы, к которой относится вопрос")
+    question: str = Field(description="Открытый вопрос, как его задал бы преподаватель на устном зачёте")
+    reference_answer: str = Field(description="Эталонный ответ: ключевые пункты, которые должен назвать студент, "
+                                              "2–5 предложений, строго по фрагменту")
+    source_chunk_id: int = Field(description="Номер фрагмента, из которого взят вопрос")
+
+
+class _OpenQuizOut(BaseModel):
+    questions: list[_OpenQOut]
+
+
+OPEN_QUIZ_SYSTEM = (
+    "Ты преподаватель, который принимает устный зачёт. Составь открытые вопросы (без вариантов ответа) "
+    "ТОЛЬКО по переданным фрагментам лекций: ответ на каждый вопрос должен быть в этих фрагментах. "
+    "Спрашивай так, как спрашивают на зачёте: «Объясните…», «Чем отличается…», «Назовите и опишите…», "
+    "«Приведите пример…». На вопрос можно ответить устно за 1–2 минуты. "
+    "К каждому вопросу дай эталонный ответ — ключевые пункты из лекции. "
+    "Не повторяй вопросы. Распредели вопросы между темами поровну."
+)
+
+
+class _GradeOut(BaseModel):
+    score: int = Field(description="Оценка ответа от 0 до 100: насколько полно и верно раскрыты ключевые пункты")
+    feedback: str = Field(description="2–4 предложения студенту: что сказано верно, что упущено или неверно")
+
+
+GRADE_SYSTEM = (
+    "Ты доброжелательный, но честный преподаватель на устном зачёте. Оцени ответ студента на открытый вопрос, "
+    "сверяясь с эталонным ответом и фрагментом лекции. Ответ мог быть надиктован голосом и расшифрован "
+    "автоматически: не снижай оценку за оговорки, слова-паразиты, ошибки распознавания и стиль речи — "
+    "оценивай только содержание. Свои слова студента засчитывай, если смысл верный. "
+    "100 — раскрыты все ключевые пункты без ошибок; 70–90 — основное верно, есть упущения; "
+    "40–60 — частично; 1–30 — в основном неверно; 0 — нет ответа по существу. "
+    "В отзыве обращайся к студенту на «вы»."
+)
+
+
+def _mock_open_questions(topics: list[dict], chunks: dict[int, str], n: int,
+                         topic_chunks: dict[int, list[int]]) -> list[_OpenQOut]:
+    out = []
+    for k in range(n):
+        tp = topics[k % len(topics)]
+        cids = [c for c in topic_chunks.get(tp["id"], []) if c in chunks] or list(chunks)
+        cid = cids[k % len(cids)]
+        sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", chunks[cid]) if len(s.split()) >= 5]
+        sent = sentences[k % len(sentences)] if sentences else chunks[cid][:300]
+        out.append(_OpenQOut(topic_id=tp["id"], question=f"(тестовый режим) Расскажите по теме «{tp['title']}»: "
+                             f"что говорится в лекции об этом? (вопрос {k + 1})",
+                             reference_answer=sent[:400], source_chunk_id=cid))
+    return out
+
+
+async def generate_open_questions(topics: list[dict], chunks: dict[int, str], n_questions: int, lang: str,
+                                  topic_chunks: dict[int, list[int]] | None = None,
+                                  avoid: list[str] | None = None) -> list[_OpenQOut]:
+    if AI_PROVIDER == "mock":
+        return _mock_open_questions(topics, chunks, n_questions + len(avoid or []), topic_chunks or {})[-n_questions:]
+    topics_txt = "\n".join(f"- id {t['id']}: {t['title']}" for t in topics)
+    chunks_txt = "\n\n".join(f"[фрагмент {cid}]\n{text}" for cid, text in chunks.items())
+    prompt = (f"Темы зачёта:\n{topics_txt}\n\nФрагменты лекций:\n\n{chunks_txt}{_avoid_txt(avoid)}\n\n"
+              f"Составь {n_questions} открытых вопросов. Пиши на {LANG_NAMES.get(lang, 'русском')} языке.")
+    result = await _ask_json(OPEN_QUIZ_SYSTEM, _text(prompt), _OpenQuizOut, "medium")
+    topic_ids = {t["id"] for t in topics}
+    good = []
+    for q in result.questions:
+        if q.topic_id in topic_ids and q.question.strip() and q.reference_answer.strip():
+            if q.source_chunk_id not in chunks:
+                q.source_chunk_id = None
+            good.append(q)
+    if not good:
+        raise AIError("ИИ не смог составить вопросы по этим темам. Попробуйте ещё раз.")
+    return good[:n_questions]
+
+
+def _mock_grade(reference: str, answer: str) -> _GradeOut:
+    """Без ИИ: доля слов эталона (от 5 букв), встретившихся в ответе."""
+    norm = lambda s: {w.lower()[:6] for w in re.findall(r"\w{5,}", s)}
+    ref, ans = norm(reference), norm(answer)
+    score = round(100 * len(ref & ans) / len(ref)) if ref else 0
+    return _GradeOut(score=min(100, score), feedback="(тестовый режим) Оценка по совпадению ключевых слов с лекцией.")
+
+
+async def grade_open_answer(question: str, reference: str, lecture: str, answer: str, lang: str) -> _GradeOut:
+    if not answer.strip():
+        return _GradeOut(score=0, feedback="Ответ пустой.")
+    if AI_PROVIDER == "mock":
+        return _mock_grade(reference, answer)
+    prompt = (f"Вопрос: {question}\n\nЭталонный ответ: {reference}\n\nФрагмент лекции:\n{lecture[:6000]}\n\n"
+              f"Ответ студента:\n{answer[:6000]}\n\n"
+              f"Отзыв пиши на {LANG_NAMES.get(lang, 'русском')} языке.")
+    result = await _ask_json(GRADE_SYSTEM, _text(prompt), _GradeOut, "low")
+    result.score = min(100, max(0, result.score))
+    return result
+
+
+TRANSCRIBE_SYSTEM = (
+    "Ты точно расшифровываешь голосовые ответы студентов на зачёте. Запиши речь дословно на том языке, "
+    "на котором говорят (русский, казахский, английский), не переводи и не исправляй смысл. "
+    "Убери только явные слова-паразиты («э-э», «ну»). Если речи нет, верни пустую строку."
+)
+
+
+async def transcribe_audio(data: bytes, mime: str) -> str:
+    """Голосовое сообщение → текст. Claude не принимает аудио, поэтому расшифровывает Gemini
+    (нужен GEMINI_API_KEY, даже если основной провайдер — Claude)."""
+    if AI_PROVIDER == "mock":
+        raise AIError("В тестовом режиме без ИИ голосовые не распознаются — напишите ответ текстом.")
+    if not GEMINI_API_KEY:
+        raise AIError("Для голосовых ответов нужен GEMINI_API_KEY в файле .env. Пока напишите ответ текстом.")
+    if len(data) > 15 * 1024 * 1024:
+        raise AIError("Голосовое слишком длинное. Уложитесь в 5 минут.")
+    parts = [{"type": "audio", "data": data, "mime": mime},
+             {"type": "text", "text": "Расшифруй это голосовое сообщение."}]
+    raw = await _ask_gemini(TRANSCRIBE_SYSTEM, parts, _Transcript, "low")
+    try:
+        return _Transcript.model_validate(json.loads(raw)).text.strip()
+    except (json.JSONDecodeError, ValidationError):
+        raise AIError("Не удалось распознать голосовое. Попробуйте ещё раз или напишите текстом.")

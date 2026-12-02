@@ -26,6 +26,12 @@ STATUS_ICON = {"good": "🟢", "ok": "🟡", "weak": "🔴", "new": "⚪"}
 class NewSubject(StatesGroup):
     title = State()
     exam_date = State()
+    exam_format = State()
+
+
+class OpenAnswer(StatesGroup):
+    """Ждём ответ на открытый вопрос устного зачёта — текстом или голосовым."""
+    wait = State()
 
 
 def _user(obj: Message | CallbackQuery):
@@ -107,14 +113,65 @@ async def new_date(msg: Message, state: FSMContext):
     except ValueError:
         await msg.answer(t("bad_date", user.lang))
         return
+    if exam <= date.today():
+        await send_error(msg, user.lang, svc.UserError(t("date_past", user.lang)))
+        return
+    await state.update_data(exam_date=exam.isoformat())
+    await state.set_state(NewSubject.exam_format)
+    await msg.answer(t("ask_format", user.lang), reply_markup=format_kb(user.lang, "nf"))
+
+
+def format_kb(lang: str, prefix: str):
+    return kb([(t("fmt_test", lang), f"{prefix}:test")], [(t("fmt_oral", lang), f"{prefix}:oral")])
+
+
+@router.callback_query(NewSubject.exam_format, F.data.startswith("nf:"))
+async def new_format(cb: CallbackQuery, state: FSMContext):
+    user = _user(cb)
+    fmt = cb.data.split(":")[1]
     data = await state.get_data()
     try:
-        subj = svc.create_subject(user.id, data["title"], exam)
-    except svc.UserError as e:
-        await send_error(msg, user.lang, e)
+        exam = date.fromisoformat(data["exam_date"])
+        subj = svc.create_subject(user.id, data["title"], exam, fmt)
+    except (svc.UserError, KeyError) as e:
+        await cb.answer()
+        await send_error(cb.message, user.lang, e)
         return
     await state.clear()
-    await msg.answer(t("subject_created", user.lang, title=esc(subj.title), date=exam.strftime("%d.%m.%Y")))
+    await cb.answer()
+    await cb.message.edit_reply_markup(reply_markup=None)
+    await cb.message.answer(t("subject_created", user.lang, title=esc(subj.title), date=exam.strftime("%d.%m.%Y"))
+                            + "\n\n" + t("format_is", user.lang, fmt=t(f"fmt_{fmt}", user.lang)))
+
+
+@router.message(Command("format"))
+async def cmd_format(msg: Message):
+    user = _user(msg)
+    subj = svc.current_subject(user.id)
+    if not subj:
+        await msg.answer(t("no_subject", user.lang))
+        return
+    await msg.answer(t("format_current", user.lang, title=esc(subj.title),
+                       fmt=t(f"fmt_{subj.exam_format or 'test'}", user.lang)),
+                     reply_markup=format_kb(user.lang, "sf"))
+
+
+@router.callback_query(F.data.startswith("sf:"))
+async def cb_set_format(cb: CallbackQuery):
+    user = _user(cb)
+    subj = svc.current_subject(user.id)
+    fmt = cb.data.split(":")[1]
+    await cb.answer()
+    if not subj:
+        await cb.message.answer(t("no_subject", user.lang))
+        return
+    try:
+        svc.set_exam_format(user.id, subj.id, fmt)
+    except svc.UserError as e:
+        await send_error(cb.message, user.lang, e)
+        return
+    await cb.message.edit_reply_markup(reply_markup=None)
+    await cb.message.answer(t("format_is", user.lang, fmt=t(f"fmt_{fmt}", user.lang)))
 
 
 @router.message(Command("subjects"))
@@ -332,15 +389,29 @@ async def cmd_today(msg: Message):
 
 # ---------- Тесты ----------
 
-async def start_quiz(msg: Message, user, kind: str, bot: Bot):
+async def ask_count(msg: Message, user, kind: str):
+    """Перед тестом — выбор количества вопросов."""
     subj = svc.current_subject(user.id)
     if not subj:
         await msg.answer(t("no_subject", user.lang))
         return
+    default = svc.DEFAULT_N.get(kind, 10)
+    counts = sorted({5, 10, 15, 20, default})
+    key = "count_oral" if subj.exam_format == "oral" else "count_test"
+    await msg.answer(t(key, user.lang, kind=t(f"kind_{kind}", user.lang), d=default),
+                     reply_markup=kb([((f"• {n} •" if n == default else str(n)), f"qn:{kind}:{n}") for n in counts]))
+
+
+async def start_quiz(msg: Message, user, kind: str, bot: Bot, state: FSMContext, n: int | None = None):
+    subj = svc.current_subject(user.id)
+    if not subj:
+        await msg.answer(t("no_subject", user.lang))
+        return
+    await state.clear()
     status = await msg.answer(t("generating", user.lang))
     await bot.send_chat_action(msg.chat.id, ChatAction.TYPING)
     try:
-        quiz = await svc.create_quiz(user.id, subj.id, kind)
+        quiz = await svc.create_quiz(user.id, subj.id, kind, n)
     except svc.UserError as e:
         await status.edit_text(t("error", user.lang, msg=esc(str(e))))
         return
@@ -349,39 +420,133 @@ async def start_quiz(msg: Message, user, kind: str, bot: Bot):
         await status.edit_text(t("error", user.lang, msg=t("quiz_failed", user.lang)))
         return
     await status.delete()
-    await send_question(msg, user, quiz, 0)
+    await send_question(msg, user, quiz, 0, state)
 
 
-async def send_question(msg: Message, user, quiz, index: int):
+async def send_question(msg: Message, user, quiz, index: int, state: FSMContext):
     q = quiz.questions[index]
+    head = t("question", user.lang, i=index + 1, n=len(quiz.questions), text=esc(q.text))
+    if q.kind == "open":
+        await state.set_state(OpenAnswer.wait)
+        await state.update_data(open_qid=q.id)
+        await msg.answer(head + "\n\n" + t("open_hint", user.lang))
+        return
     opts = "\n".join(f"{LETTERS[i]}) {esc(o)}" for i, o in enumerate(q.options))
-    text = t("question", user.lang, i=index + 1, n=len(quiz.questions), text=esc(q.text)) + "\n\n" + opts
-    await msg.answer(text, reply_markup=kb([(LETTERS[i], f"ans:{q.id}:{i}") for i in range(len(q.options))]))
+    await msg.answer(head + "\n\n" + opts,
+                     reply_markup=kb([(LETTERS[i], f"ans:{q.id}:{i}") for i in range(len(q.options))]))
 
 
 @router.message(Command("test"))
-async def cmd_test(msg: Message, bot: Bot):
-    await start_quiz(msg, _user(msg), "daily", bot)
+async def cmd_test(msg: Message):
+    await ask_count(msg, _user(msg), "daily")
+
+
+@router.message(Command("more"))
+async def cmd_more(msg: Message):
+    await ask_count(msg, _user(msg), "extra")
 
 
 @router.message(Command("review"))
-async def cmd_review(msg: Message, bot: Bot):
-    await start_quiz(msg, _user(msg), "review", bot)
+async def cmd_review(msg: Message):
+    await ask_count(msg, _user(msg), "review")
 
 
 @router.message(Command("final"))
-async def cmd_final(msg: Message, bot: Bot):
-    await start_quiz(msg, _user(msg), "final", bot)
+async def cmd_final(msg: Message):
+    await ask_count(msg, _user(msg), "final")
 
 
 @router.callback_query(F.data.startswith("quiz:"))
-async def cb_quiz(cb: CallbackQuery, bot: Bot):
+async def cb_quiz(cb: CallbackQuery):
     await cb.answer()
-    await start_quiz(cb.message, _user(cb), cb.data.split(":")[1], bot)
+    await ask_count(cb.message, _user(cb), cb.data.split(":")[1])
+
+
+@router.callback_query(F.data.startswith("qn:"))
+async def cb_quiz_count(cb: CallbackQuery, bot: Bot, state: FSMContext):
+    _, kind, n = cb.data.split(":")
+    await cb.answer()
+    try:
+        await cb.message.edit_reply_markup(reply_markup=None)
+    except Exception:
+        pass
+    await start_quiz(cb.message, _user(cb), kind, bot, state, int(n))
+
+
+async def finish_and_report(msg: Message, user, quiz_id: int, state: FSMContext):
+    await state.clear()
+    res = svc.finish_quiz(user.id, quiz_id)
+    lines = [t("result", user.lang, c=res["correct"], t=res["total"])]
+    if res["open"]:
+        lines.append(t("result_open", user.lang, p=round(100 * (res["score"] or 0))))
+    lines.append("")
+    weak = [x for x in res["topics"] if x["weak"]]
+    if weak:
+        lines.append(t("weak_list", user.lang))
+        lines += [f"🔴 {esc(x['title'])} ({x['correct']}/{x['total']})" for x in weak]
+    else:
+        lines.append(t("all_good", user.lang))
+    buttons = [[(t("btn_more", user.lang), "quiz:extra")], [(t("btn_web", user.lang), "web")]]
+    if weak:
+        buttons.insert(1, [(t("btn_review", user.lang), "quiz:review")])
+    await msg.answer("\n".join(lines), reply_markup=kb(*buttons))
+
+
+async def next_or_finish(msg: Message, user, quiz_id: int, state: FSMContext):
+    quiz = svc.get_quiz(user.id, quiz_id)
+    nxt = next((i for i, qq in enumerate(quiz.questions) if not qq.answered), None)
+    if nxt is not None:
+        await send_question(msg, user, quiz, nxt, state)
+    else:
+        await finish_and_report(msg, user, quiz_id, state)
+
+
+@router.message(OpenAnswer.wait, F.voice | F.audio | (F.text & ~F.text.startswith("/")))
+async def on_open_answer(msg: Message, state: FSMContext, bot: Bot):
+    """Ответ на открытый вопрос: текст или голосовое → ИИ оценивает по лекции."""
+    user = _user(msg)
+    qid = (await state.get_data()).get("open_qid")
+    if not qid:
+        await state.clear()
+        return
+    status = await msg.answer(t("open_checking_voice" if (msg.voice or msg.audio) else "open_checking", user.lang))
+    await bot.send_chat_action(msg.chat.id, ChatAction.TYPING)
+    transcript = None
+    try:
+        if msg.voice or msg.audio:
+            media = msg.voice or msg.audio
+            if (media.duration or 0) > 300:
+                raise svc.UserError(t("voice_too_long", user.lang))
+            buf = await bot.download(media.file_id, timeout=120)
+            q, transcript = await svc.answer_voice(user.id, qid, buf.read(), media.mime_type or "audio/ogg")
+        else:
+            q = await svc.answer_open(user.id, qid, msg.text)
+    except svc.UserError as e:
+        await status.edit_text(t("error", user.lang, msg=esc(str(e))))
+        return  # ждём ответ ещё раз
+    except (asyncio.TimeoutError, TimeoutError):
+        await status.edit_text(t("error", user.lang, msg=t("voice_failed", user.lang)))
+        return
+    except Exception:
+        log.exception("open answer failed")
+        await status.edit_text(t("error", user.lang, msg=t("voice_failed", user.lang)))
+        return
+    pct = round(100 * (q.score or 0))
+    icon = "🟢" if pct >= 85 else "🟡" if pct >= 60 else "🔴"
+    parts = []
+    if transcript:
+        parts.append(t("open_transcript", user.lang, text=esc(transcript[:1500])))
+    parts.append(f"{icon} <b>{t('open_score', user.lang, p=pct)}</b>\n{esc(q.feedback)}")
+    parts.append(t("open_reference", user.lang, text=esc(q.explanation)))
+    src = svc.chunk_source(q.source_chunk_id)
+    if src:
+        parts.append(f"<i>{t('source', user.lang, src=esc(src))}</i>")
+    await status.edit_text("\n\n".join(parts))
+    await next_or_finish(msg, user, q.quiz_id, state)
 
 
 @router.callback_query(F.data.startswith("ans:"))
-async def cb_answer(cb: CallbackQuery):
+async def cb_answer(cb: CallbackQuery, state: FSMContext):
     user = _user(cb)
     _, qid, choice = cb.data.split(":")
     try:
@@ -399,23 +564,9 @@ async def cb_answer(cb: CallbackQuery):
         await cb.message.edit_text(cb.message.html_text + extra, reply_markup=None)
     except Exception:
         await cb.message.answer(extra)
-
-    nxt = next((i for i, qq in enumerate(quiz.questions) if qq.user_answer is None), None)
-    if nxt is not None:
-        await send_question(cb.message, user, quiz, nxt)
+    if quiz.finished_at:
         return
-    res = svc.finish_quiz(user.id, quiz.id)
-    lines = [t("result", user.lang, c=res["correct"], t=res["total"]), ""]
-    weak = [x for x in res["topics"] if x["weak"]]
-    if weak:
-        lines.append(t("weak_list", user.lang))
-        lines += [f"🔴 {esc(x['title'])} ({x['correct']}/{x['total']})" for x in weak]
-    else:
-        lines.append(t("all_good", user.lang))
-    buttons = [[(t("btn_web", user.lang), "web")]]
-    if weak:
-        buttons.insert(0, [(t("btn_review", user.lang), "quiz:review")])
-    await cb.message.answer("\n".join(lines), reply_markup=kb(*buttons))
+    await next_or_finish(cb.message, user, quiz.id, state)
 
 
 # ---------- Прогресс и веб ----------
@@ -481,6 +632,7 @@ async def setup_commands(bot: Bot):
     """Меню команд в Telegram (кнопка «/» рядом с полем ввода)."""
     from aiogram.types import BotCommand
     cmds = [("new", "Новый предмет"), ("today", "Темы на сегодня"), ("test", "Тест дня"),
+            ("more", "Пройти ещё тест"), ("format", "Формат экзамена: тест или устный зачёт"),
             ("plan", "План подготовки"), ("progress", "Готовность к экзамену"),
             ("review", "Повторить слабые темы"), ("final", "Итоговый тест"),
             ("quiz", "Викторина для Quizizz по темам"), ("import", "Свои вопросы в викторину"),

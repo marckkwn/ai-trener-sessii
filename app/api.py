@@ -21,6 +21,13 @@ WEB_DIR = BASE_DIR / "web"
 COOKIE = "sid"
 
 
+@app.on_event("startup")
+def _startup():
+    # Создаёт таблицы и добавляет новые столбцы, даже если сайт запущен без main.py
+    from .db import init_db
+    init_db()
+
+
 # ---------- Сессия ----------
 
 def _sign(user_id: int) -> str:
@@ -207,18 +214,30 @@ def set_lang(body: LangIn, uid: int = Depends(current_user_id)):
 @app.get("/api/subjects")
 def subjects(uid: int = Depends(current_user_id)):
     return [{"id": s.id, "title": s.title, "exam_date": s.exam_date.isoformat(),
+             "exam_format": s.exam_format or "test",
              "days_left": (s.exam_date - date.today()).days} for s in svc.list_subjects(uid)]
 
 
 class SubjectIn(BaseModel):
     title: str
     exam_date: date
+    exam_format: str = "test"  # test | oral (устный зачёт)
 
 
 @app.post("/api/subjects")
 def create_subject(body: SubjectIn, uid: int = Depends(current_user_id)):
-    s = svc.create_subject(uid, body.title, body.exam_date)
+    s = svc.create_subject(uid, body.title, body.exam_date, body.exam_format)
     return {"id": s.id}
+
+
+class FormatIn(BaseModel):
+    exam_format: str
+
+
+@app.post("/api/subjects/{subject_id}/format")
+def set_format(subject_id: int, body: FormatIn, uid: int = Depends(current_user_id)):
+    svc.set_exam_format(uid, subject_id, body.exam_format)
+    return svc.subject_overview(uid, subject_id)
 
 
 @app.get("/api/subjects/{subject_id}")
@@ -251,16 +270,17 @@ def build_plan(subject_id: int, uid: int = Depends(current_user_id)):
 
 class QuizIn(BaseModel):
     kind: str = "daily"
+    n: int | None = None  # количество вопросов (3–30); по умолчанию 10, итоговый — 15
 
 
 @app.post("/api/subjects/{subject_id}/quiz")
 async def new_quiz(subject_id: int, body: QuizIn, uid: int = Depends(current_user_id)):
-    if body.kind not in ("daily", "review", "final"):
+    if body.kind not in svc.QUIZ_KINDS:
         raise HTTPException(400, "Неизвестный тип теста")
-    quiz = await svc.create_quiz(uid, subject_id, body.kind)
+    quiz = await svc.create_quiz(uid, subject_id, body.kind, body.n)
     titles = {t.id: t.title for t in svc.topics_of(subject_id)}
     return {"id": quiz.id, "kind": quiz.kind,
-            "questions": [{"id": q.id, "text": q.text, "options": q.options,
+            "questions": [{"id": q.id, "kind": q.kind, "text": q.text, "options": q.options,
                            "topic": titles.get(q.topic_id, "")} for q in quiz.questions]}
 
 
@@ -268,8 +288,9 @@ async def new_quiz(subject_id: int, body: QuizIn, uid: int = Depends(current_use
 def quiz_details(quiz_id: int, uid: int = Depends(current_user_id)):
     quiz = svc.get_quiz(uid, quiz_id)
     return {"id": quiz.id, "kind": quiz.kind, "score": quiz.score,
-            "questions": [{"id": q.id, "text": q.text, "options": q.options, "correct": q.correct,
-                           "user_answer": q.user_answer, "explanation": q.explanation,
+            "questions": [{"id": q.id, "kind": q.kind, "text": q.text, "options": q.options, "correct": q.correct,
+                           "user_answer": q.user_answer, "user_text": q.user_text, "score": q.score,
+                           "feedback": q.feedback, "explanation": q.explanation,
                            "source": svc.chunk_source(q.source_chunk_id)} for q in quiz.questions]}
 
 
@@ -282,6 +303,31 @@ def answer(question_id: int, body: AnswerIn, uid: int = Depends(current_user_id)
     q = svc.answer_question(uid, question_id, body.answer)
     return {"correct": q.user_answer == q.correct, "correct_index": q.correct,
             "explanation": q.explanation, "source": svc.chunk_source(q.source_chunk_id)}
+
+
+def _open_result(q, transcript: str | None = None) -> dict:
+    return {"score": q.score, "feedback": q.feedback, "reference": q.explanation, "user_text": q.user_text,
+            "transcript": transcript, "source": svc.chunk_source(q.source_chunk_id)}
+
+
+class OpenAnswerIn(BaseModel):
+    text: str
+
+
+@app.post("/api/questions/{question_id}/open")
+async def answer_open(question_id: int, body: OpenAnswerIn, uid: int = Depends(current_user_id)):
+    """Открытый вопрос (устный зачёт): ответ текстом."""
+    return _open_result(await svc.answer_open(uid, question_id, body.text))
+
+
+@app.post("/api/questions/{question_id}/voice")
+async def answer_voice(question_id: int, file: UploadFile = File(...), uid: int = Depends(current_user_id)):
+    """Открытый вопрос: голосовой ответ (запись с микрофона) → расшифровка → оценка."""
+    data = await file.read()
+    if len(data) > 15 * 1024 * 1024:
+        raise HTTPException(400, "Запись слишком длинная — уложитесь в 5 минут")
+    q, transcript = await svc.answer_voice(uid, question_id, data, file.content_type or "audio/wav")
+    return _open_result(q, transcript)
 
 
 @app.post("/api/quizzes/{quiz_id}/finish")
