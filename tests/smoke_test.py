@@ -31,7 +31,7 @@ async def fake_topics(chunks, lang, syllabus_hint=""):
             for i, (cid, _) in enumerate(chunks, 1)]
 
 
-async def fake_questions(topics, chunks, n, lang, topic_chunks=None):
+async def fake_questions(topics, chunks, n, lang, topic_chunks=None, avoid=None):
     cid = next(iter(chunks))
     out = []
     for k in range(n):
