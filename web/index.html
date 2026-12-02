@@ -54,6 +54,12 @@
         <label class="muted small">Дата экзамена
           <input name="exam_date" type="date" required>
         </label>
+        <label class="muted small">Формат экзамена
+          <select name="exam_format">
+            <option value="test">Тест (варианты ответа)</option>
+            <option value="oral">Устный зачёт (открытые вопросы)</option>
+          </select>
+        </label>
         <button class="btn" type="submit">Добавить предмет</button>
       </form>
     </aside>
@@ -72,6 +78,12 @@
           <div>
             <h1 id="s-title"></h1>
             <p id="s-meta" class="muted"></p>
+            <label class="muted small format-pick">Формат экзамена:
+              <select id="s-format">
+                <option value="test">тест с вариантами</option>
+                <option value="oral">устный зачёт — отвечаю текстом или голосом</option>
+              </select>
+            </label>
           </div>
           <div class="readiness">
             <div class="readiness-num"><span id="s-ready">0</span>%</div>
@@ -81,6 +93,7 @@
 
         <div class="actions">
           <button class="btn" data-quiz="daily">Тест на сегодня</button>
+          <button class="btn secondary" data-quiz="extra" title="Новые вопросы по темам дня и слабым темам">Пройти ещё</button>
           <button class="btn secondary" data-quiz="review">Повторить слабые темы</button>
           <button class="btn secondary" data-quiz="final">Итоговый тест</button>
           <button id="build-plan" class="btn ghost">Пересоставить план</button>

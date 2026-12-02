@@ -168,6 +168,34 @@ input, select {
 .feedback { margin: 10px 0; padding: 10px 12px; background: var(--bg); border-radius: 8px; }
 .result-big { font-size: 40px; font-weight: 700; color: var(--accent); }
 
+/* Выбор количества вопросов */
+.count-pick { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 12px 0 16px; }
+.count {
+  min-width: 48px; padding: 8px 12px; border: 1px solid var(--border); border-radius: 8px;
+  background: var(--surface); color: var(--text); font: inherit; font-weight: 600; cursor: pointer;
+}
+.count:hover { border-color: var(--accent); }
+.count.active { background: var(--accent); border-color: var(--accent); color: #fff; }
+.count-pick input { width: 80px; }
+
+/* Устный зачёт: открытый вопрос */
+textarea {
+  font: inherit; color: var(--text); background: var(--surface);
+  border: 1px solid var(--border); border-radius: 8px; padding: 10px; width: 100%; resize: vertical;
+}
+.open-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 10px; }
+.btn.recording { background: var(--weak); border-color: var(--weak); color: #fff; }
+#rec-status { color: var(--weak); }
+.your-answer { padding: 10px 12px; border: 1px solid var(--border); border-radius: 8px; white-space: pre-wrap; }
+.open-score { font-size: 28px; font-weight: 700; margin-bottom: 4px; }
+.open-score.inline { font-size: inherit; margin: 0 6px 0 0; }
+.open-score.good { color: var(--good); }
+.open-score.ok { color: var(--ok); }
+.open-score.weak { color: var(--weak); }
+.reference { margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--border); }
+.format-pick { display: block; margin-top: 4px; }
+.format-pick select { width: auto; padding: 3px 8px; font-size: 13px; }
+
 .toast {
   position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%);
   background: var(--text); color: var(--surface); padding: 10px 16px; border-radius: 8px; z-index: 20;

@@ -1,7 +1,8 @@
 // Веб-приложение ИИ-тренера. Все данные берутся из того же API, что использует бот.
 const $ = (sel) => document.querySelector(sel);
 const state = { subjects: [], current: null, overview: null, quiz: null, qIndex: 0 };
-const KIND_NAMES = { daily: "Тест дня", review: "Повторение", final: "Итоговый" };
+const KIND_NAMES = { daily: "Тест дня", extra: "Ещё тест", review: "Повторение", final: "Итоговый" };
+const FORMAT_NAMES = { test: "тест", oral: "устный зачёт" };
 const STATUS_NAMES = { good: "выучено", ok: "почти", weak: "слабая", new: "не проверяли" };
 
 function esc(s) {
@@ -129,7 +130,10 @@ $("#new-subject").onsubmit = async (e) => {
   const f = new FormData(e.target);
   const btn = e.target.querySelector("button");
   await withBusy(btn, async () => {
-    const res = await api("/api/subjects", { method: "POST", body: { title: f.get("title"), exam_date: f.get("exam_date") } });
+    const res = await api("/api/subjects", {
+      method: "POST",
+      body: { title: f.get("title"), exam_date: f.get("exam_date"), exam_format: f.get("exam_format") || "test" },
+    });
     e.target.reset();
     state.current = res.id;
     await loadSubjects();
@@ -154,6 +158,7 @@ function renderSubject() {
   const o = state.overview;
   $("#s-title").textContent = o.title;
   $("#s-meta").textContent = `Экзамен ${fmtDate(o.exam_date)} · осталось дней: ${o.days_left} · тем: ${o.topics.length}`;
+  $("#s-format").value = o.exam_format || "test";
   $("#s-ready").textContent = o.readiness;
   renderPlan(o);
   renderMap(o);
@@ -342,6 +347,19 @@ $("#build-plan").onclick = (e) => withBusy(e.target, async () => {
   toast("План составлен");
 });
 
+$("#s-format").onchange = async (e) => {
+  try {
+    state.overview = await api(`/api/subjects/${state.current}/format`, { method: "POST", body: { exam_format: e.target.value } });
+    renderSubject();
+    toast(e.target.value === "oral"
+      ? "Устный зачёт: в тестах будут открытые вопросы — отвечайте текстом или голосом"
+      : "Формат: тест с вариантами ответа");
+  } catch (err) {
+    toast(err.message);
+    e.target.value = state.overview?.exam_format || "test";
+  }
+};
+
 function switchTab(name) {
   document.querySelectorAll(".tab").forEach((t) => t.classList.toggle("active", t.dataset.tab === name));
   document.querySelectorAll(".tab-body").forEach((b) => (b.hidden = b.id !== `tab-${name}`));
@@ -355,23 +373,184 @@ $("#lang").onchange = async (e) => {
 
 // ---------- Тест ----------
 
-document.querySelectorAll("[data-quiz]").forEach((btn) => (btn.onclick = () => withBusy(btn, async () => {
-  btn.textContent = "ИИ составляет вопросы…";
-  state.quiz = await api(`/api/subjects/${state.current}/quiz`, { method: "POST", body: { kind: btn.dataset.quiz } });
-  state.qIndex = 0;
+const QUIZ_TITLES = {
+  daily: "Тест на сегодня", extra: "Пройти ещё — новые вопросы", review: "Повторение слабых тем", final: "Итоговый тест",
+};
+const DEFAULT_N = { daily: 10, extra: 10, review: 10, final: 15 };
+
+// Перед тестом — выбор количества вопросов
+function showCountPicker(kind) {
+  const oral = state.overview?.exam_format === "oral";
+  const def = DEFAULT_N[kind] || 10;
+  const counts = [...new Set([5, 10, 15, 20, def])].sort((a, b) => a - b);
   $("#quiz").hidden = false;
-  renderQuestion();
-})));
+  $("#q-progress").textContent = QUIZ_TITLES[kind] || "Тест";
+  $("#q-body").innerHTML = `
+    <div class="q-text">Сколько вопросов?</div>
+    <p class="muted small">${oral
+      ? "Устный зачёт: открытые вопросы, отвечайте своими словами — текстом или голосом. ИИ сверит ответ с лекцией."
+      : "Вопросы с 4 вариантами ответа по вашим лекциям."}
+      ${kind === "extra" ? " Вопросы не повторяют уже пройденные." : ""}</p>
+    <div class="count-pick">${counts.map((n) =>
+      `<button class="count ${n === def ? "active" : ""}" data-n="${n}">${n}</button>`).join("")}
+      <input id="q-count" type="number" min="3" max="30" value="${def}" title="Своё число (3–30)">
+    </div>
+    <button class="btn" id="q-start">Начать</button>`;
+  document.querySelectorAll(".count").forEach((b) => (b.onclick = () => {
+    document.querySelectorAll(".count").forEach((x) => x.classList.toggle("active", x === b));
+    $("#q-count").value = b.dataset.n;
+  }));
+  $("#q-count").oninput = () => document.querySelectorAll(".count").forEach((x) =>
+    x.classList.toggle("active", x.dataset.n === $("#q-count").value));
+  $("#q-start").onclick = (e) => withBusy(e.target, async () => {
+    const n = Math.max(3, Math.min(30, parseInt($("#q-count").value, 10) || def));
+    e.target.textContent = "ИИ составляет вопросы…";
+    state.quiz = await api(`/api/subjects/${state.current}/quiz`, { method: "POST", body: { kind, n } });
+    state.qIndex = 0;
+    renderQuestion();
+  });
+}
+
+document.querySelectorAll("[data-quiz]").forEach((btn) => (btn.onclick = () => showCountPicker(btn.dataset.quiz)));
 
 function renderQuestion() {
   const q = state.quiz.questions[state.qIndex];
   $("#q-progress").textContent = `Вопрос ${state.qIndex + 1} из ${state.quiz.questions.length}`;
+  if (q.kind === "open") return renderOpenQuestion(q);
   $("#q-body").innerHTML = `
     <div class="q-topic">${esc(q.topic)}</div>
     <div class="q-text">${esc(q.text)}</div>
     ${q.options.map((o, i) => `<button class="option" data-i="${i}">${"ABCD"[i]}) ${esc(o)}</button>`).join("")}
     <div id="q-feedback"></div>`;
   document.querySelectorAll(".option").forEach((b) => (b.onclick = () => answer(+b.dataset.i)));
+}
+
+// ---------- Открытый вопрос (устный зачёт): ответ текстом или голосом ----------
+
+function renderOpenQuestion(q) {
+  $("#q-body").innerHTML = `
+    <div class="q-topic">${esc(q.topic)}</div>
+    <div class="q-text">${esc(q.text)}</div>
+    <div id="open-input">
+      <textarea id="open-text" rows="5" placeholder="Ответьте своими словами, как на зачёте…"></textarea>
+      <div class="open-actions">
+        <button class="btn" id="open-send">Ответить</button>
+        <button class="btn secondary" id="open-rec">🎤 Ответить голосом</button>
+        <span id="rec-status" class="muted small"></span>
+      </div>
+    </div>
+    <div id="q-feedback"></div>`;
+  $("#open-send").onclick = (e) => withBusy(e.target, async () => {
+    const text = $("#open-text").value.trim();
+    if (!text) throw new Error("Напишите ответ или запишите голосовое");
+    e.target.textContent = "ИИ проверяет ответ…";
+    const res = await api(`/api/questions/${q.id}/open`, { method: "POST", body: { text } });
+    showOpenResult(res);
+  });
+  $("#open-rec").onclick = () => toggleRecording(q);
+}
+
+const rec = { recorder: null, chunks: [], stream: null, timer: null, started: 0 };
+
+async function toggleRecording(q) {
+  const btn = $("#open-rec");
+  if (rec.recorder && rec.recorder.state === "recording") {
+    rec.recorder.stop();
+    return;
+  }
+  if (!navigator.mediaDevices?.getUserMedia || !window.MediaRecorder) {
+    toast("Браузер не поддерживает запись с микрофона — напишите ответ текстом");
+    return;
+  }
+  try {
+    rec.stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  } catch {
+    toast("Нет доступа к микрофону. Разрешите его в настройках браузера или ответьте текстом.");
+    return;
+  }
+  rec.chunks = [];
+  rec.recorder = new MediaRecorder(rec.stream);
+  rec.recorder.ondataavailable = (e) => e.data.size && rec.chunks.push(e.data);
+  rec.recorder.onstop = async () => {
+    clearInterval(rec.timer);
+    rec.stream.getTracks().forEach((t) => t.stop());
+    btn.textContent = "🎤 Ответить голосом";
+    btn.classList.remove("recording");
+    const blob = new Blob(rec.chunks, { type: rec.recorder.mimeType || "audio/webm" });
+    await withBusy(btn, async () => {
+      $("#rec-status").textContent = "";
+      btn.textContent = "Расшифровываю и проверяю…";
+      $("#open-send").disabled = true;
+      try {
+        const wav = await toWav(blob);
+        const fd = new FormData();
+        fd.append("file", wav, "answer.wav");
+        const res = await api(`/api/questions/${q.id}/voice`, { method: "POST", body: fd });
+        showOpenResult(res);
+      } finally {
+        if ($("#open-send")) $("#open-send").disabled = false;
+      }
+    });
+  };
+  rec.recorder.start();
+  rec.started = Date.now();
+  btn.textContent = "⏹ Остановить и отправить";
+  btn.classList.add("recording");
+  const tick = () => {
+    const s = Math.floor((Date.now() - rec.started) / 1000);
+    $("#rec-status").textContent = `● запись ${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+    if (s >= 300) rec.recorder.stop();  // не дольше 5 минут
+  };
+  tick();
+  rec.timer = setInterval(tick, 500);
+}
+
+// Запись браузера (webm/ogg/mp4) → WAV 16 кГц моно: этот формат одинаково понимают все ИИ-сервисы.
+async function toWav(blob) {
+  const Ctx = window.AudioContext || window.webkitAudioContext;
+  const ctx = new Ctx();
+  const decoded = await ctx.decodeAudioData(await blob.arrayBuffer());
+  ctx.close();
+  const rate = 16000;
+  const off = new OfflineAudioContext(1, Math.ceil(decoded.duration * rate), rate);
+  const src = off.createBufferSource();
+  src.buffer = decoded;
+  src.connect(off.destination);
+  src.start();
+  const pcm = (await off.startRendering()).getChannelData(0);
+  const buf = new ArrayBuffer(44 + pcm.length * 2);
+  const v = new DataView(buf);
+  const str = (o, s) => [...s].forEach((c, i) => v.setUint8(o + i, c.charCodeAt(0)));
+  str(0, "RIFF"); v.setUint32(4, 36 + pcm.length * 2, true); str(8, "WAVE");
+  str(12, "fmt "); v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+  v.setUint32(24, rate, true); v.setUint32(28, rate * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true);
+  str(36, "data"); v.setUint32(40, pcm.length * 2, true);
+  for (let i = 0; i < pcm.length; i++) {
+    const x = Math.max(-1, Math.min(1, pcm[i]));
+    v.setInt16(44 + i * 2, x < 0 ? x * 0x8000 : x * 0x7fff, true);
+  }
+  return new Blob([buf], { type: "audio/wav" });
+}
+
+function scoreClass(score) {
+  return score >= 0.85 ? "good" : score >= 0.6 ? "ok" : "weak";
+}
+
+function showOpenResult(res) {
+  const last = state.qIndex === state.quiz.questions.length - 1;
+  const pctScore = Math.round((res.score ?? 0) * 100);
+  $("#open-input").innerHTML = `
+    <div class="your-answer"><span class="muted small">${res.transcript ? "Ваш ответ (расшифровка голосового)" : "Ваш ответ"}</span>
+      <div>${esc(res.user_text)}</div></div>`;
+  $("#q-feedback").innerHTML = `
+    <div class="feedback">
+      <div class="open-score ${scoreClass(res.score)}">${pctScore}%</div>
+      <div>${esc(res.feedback)}</div>
+      <div class="reference"><b>Эталонный ответ:</b> ${esc(res.reference)}</div>
+      ${res.source ? `<div class="muted small">Источник: ${esc(res.source)}</div>` : ""}
+    </div>
+    <button class="btn" id="q-next">${last ? "Завершить" : "Дальше"}</button>`;
+  $("#q-next").onclick = () => (last ? finishQuiz() : (state.qIndex++, renderQuestion()));
 }
 
 async function answer(i) {
@@ -400,17 +579,32 @@ async function finishQuiz() {
   $("#q-progress").textContent = "Результат";
   $("#q-body").innerHTML = `
     <div class="result-big">${r.correct} / ${r.total}</div>
+    ${r.open ? `<p class="muted small">Устный зачёт: за каждый ответ — балл от 0 до 1 по оценке ИИ. Итог: ${Math.round((r.score ?? 0) * 100)}%</p>` : ""}
     <p>${weak.length ? "Слабые темы — они поставлены на повторение в плане:" : "Слабых тем нет, отличная работа!"}</p>
     <ul>${weak.map((t) => `<li>${esc(t.title)} (${t.correct}/${t.total})</li>`).join("")}</ul>
-    <button class="btn" id="q-done">Готово</button>`;
+    <div class="open-actions">
+      <button class="btn" id="q-more">Пройти ещё</button>
+      <button class="btn ghost" id="q-done">Готово</button>
+    </div>`;
   $("#q-done").onclick = closeQuiz;
+  $("#q-more").onclick = async () => {
+    if (state.current) state.overview = await api(`/api/subjects/${state.current}`).catch(() => state.overview);
+    showCountPicker("extra");
+  };
 }
 
 async function showReview(quizId) {
   const q = await api(`/api/quizzes/${quizId}`);
   $("#quiz").hidden = false;
   $("#q-progress").textContent = `Разбор: ${KIND_NAMES[q.kind] || q.kind}, ${Math.round((q.score ?? 0) * 100)}%`;
-  $("#q-body").innerHTML = q.questions.map((x, n) => `
+  $("#q-body").innerHTML = q.questions.map((x, n) => x.kind === "open" ? `
+    <div class="feedback">
+      <b>${n + 1}. ${esc(x.text)}</b><br>
+      ${x.score == null ? "—" : `<span class="open-score inline ${scoreClass(x.score)}">${Math.round(x.score * 100)}%</span>`}
+      Ваш ответ: ${x.user_text ? esc(x.user_text) : "—"}<br>
+      ${x.feedback ? `<i>${esc(x.feedback)}</i><br>` : ""}
+      <span class="muted small">Эталон: ${esc(x.explanation)}${x.source ? " · " + esc(x.source) : ""}</span>
+    </div>` : `
     <div class="feedback">
       <b>${n + 1}. ${esc(x.text)}</b><br>
       ${x.user_answer === x.correct ? "✅" : "❌"} Ваш ответ: ${x.user_answer == null ? "—" : esc(x.options[x.user_answer])}<br>
@@ -420,6 +614,12 @@ async function showReview(quizId) {
 }
 
 async function closeQuiz() {
+  if (rec.recorder && rec.recorder.state === "recording") {
+    rec.recorder.onstop = null;
+    rec.recorder.stop();
+    clearInterval(rec.timer);
+    rec.stream?.getTracks().forEach((t) => t.stop());
+  }
   $("#quiz").hidden = true;
   state.quiz = null;
   if (!$("#profile").hidden) await showProfile();  // разбор открыт из профиля
