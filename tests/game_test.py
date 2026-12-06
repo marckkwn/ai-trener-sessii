@@ -19,7 +19,7 @@ from fastapi.testclient import TestClient  # noqa: E402
 
 from app import services as svc  # noqa: E402
 from app.api import app  # noqa: E402
-from app.db import Quiz, SessionLocal, init_db  # noqa: E402
+from app.db import Question, Quiz, SessionLocal, init_db  # noqa: E402
 
 # Уровни: 1-й — 100 очков, 2-й — 150, 3-й — 200
 assert svc._level(0) == {"level": 1, "level_points": 0, "level_size": 100}
@@ -60,6 +60,24 @@ with SessionLocal() as db:
     q2 = Quiz(subject_id=q.subject_id, kind="extra", finished_at=datetime.now() - timedelta(days=1), score=1)
     db.add(q2)
     db.commit()
+    q2_id = q2.id  # тест без ответов: серию пока не продлевает
+assert c.get("/api/game").json()["streak"] == 1, "пустой тест не должен считаться"
+with SessionLocal() as db:
+    db.add(Question(quiz_id=q2_id, position=0, topic_id=0, text="?", options=["a", "b"], correct=0, user_answer=0))
+    db.commit()
 assert c.get("/api/game").json()["streak"] == 2
+
+# Пустой тест, закрытый сразу, не даёт очков
+before = c.get("/api/game").json()["points"]
+quiz3 = c.post(f"/api/subjects/{s['id']}/quiz", json={"kind": "extra", "n": 3}).json()
+r3 = c.post(f"/api/quizzes/{quiz3['id']}/finish").json()
+assert r3["earned"] == 0 and c.get("/api/game").json()["points"] == before, r3
+
+# Несуществующий вариант ответа отклоняется
+quiz4 = c.post(f"/api/subjects/{s['id']}/quiz", json={"kind": "extra", "n": 3}).json()
+qid = quiz4["questions"][0]["id"]
+assert c.post(f"/api/questions/{qid}/answer", json={"answer": 99}).status_code == 400
+assert c.post(f"/api/questions/{qid}/answer", json={"answer": -1}).status_code == 400
+assert c.post(f"/api/questions/{qid}/answer", json={"answer": 0}).status_code == 200
 
 print("OK: levels, streak, points, finish reward:", g)
