@@ -160,6 +160,7 @@ function renderSubject() {
   $("#s-meta").textContent = `Экзамен ${fmtDate(o.exam_date)} · осталось дней: ${o.days_left} · тем: ${o.topics.length}`;
   $("#s-format").value = o.exam_format || "test";
   $("#s-ready").textContent = o.readiness;
+  $("#s-ring").style.setProperty("--p", o.readiness);
   renderPlan(o);
   renderMap(o);
   renderMaterials(o);
@@ -224,6 +225,35 @@ function plural(n, one, few, many) {
   return m10 === 1 && m100 !== 11 ? one : m10 >= 2 && m10 <= 4 && (m100 < 12 || m100 > 14) ? few : many;
 }
 
+// ---------- Игровой прогресс: серия, очки, уровень ----------
+
+function renderGame(g) {
+  if (!g) return;
+  state.game = g;
+  const chip = $("#game-chip");
+  chip.hidden = false;
+  chip.innerHTML = `
+    <span class="streak ${g.today_done ? "lit" : ""}" title="Серия: дней подряд с тестом">🔥 ${g.streak}</span>
+    <span class="points" title="Очки за тесты и выполненные дни плана">⚡ ${g.points}</span>`;
+  const left = g.level_size - g.level_points;
+  const nudge = g.today_done
+    ? "Сегодня тест пройден — серия продлена"
+    : g.streak ? `Пройдите тест сегодня, чтобы не прервать серию из ${g.streak} ${plural(g.streak, "дня", "дней", "дней")}`
+    : "Пройдите тест сегодня и начните серию";
+  const card = $("#level-card");
+  card.hidden = false;
+  card.innerHTML = `
+    <div class="level-row"><span class="level-badge">${g.level}</span>
+      <div><div class="level-title">Уровень ${g.level}</div>
+      <div class="level-sub">ещё ${left} ${plural(left, "очко", "очка", "очков")} до ${g.level + 1}-го</div></div></div>
+    <div class="xp"><span style="width:${Math.round((100 * g.level_points) / g.level_size)}%"></span></div>
+    <div class="level-sub">${nudge}</div>`;
+}
+
+async function loadGame() {
+  renderGame(await api("/api/game").catch(() => null));
+}
+
 async function showProfile() {
   const p = await api("/api/profile");
   const s = p.stats;
@@ -245,7 +275,7 @@ async function showProfile() {
         <h1>${esc(p.user.name || "Студент")}</h1>
         <div class="muted">${account} · с нами с ${since} · язык ответов ИИ: ${p.user.lang === "kk" ? "қазақша" : "русский"}</div>
       </div>
-      <div class="readiness">
+      <div class="readiness ring" style="--p:${s.readiness}">
         <div class="readiness-num">${s.readiness}%</div>
         <div class="muted small">общая готовность</div>
       </div>
@@ -253,6 +283,7 @@ async function showProfile() {
 
     <section class="kpis">
       ${[
+        ["Уровень", p.game.level, `${p.game.points} ${plural(p.game.points, "очко", "очка", "очков")}`],
         ["Предметов", s.subjects],
         ["Тем изучается", s.topics],
         ["Тестов пройдено", s.quizzes],
@@ -321,6 +352,7 @@ async function showProfile() {
       </section>
     </div>`;
 
+  renderGame(p.game);
   $("#profile").querySelectorAll("[data-open]").forEach((b) => (b.onclick = () => openSubject(+b.dataset.open)));
   $("#profile").querySelectorAll("[data-review]").forEach((b) => (b.onclick = () => showReview(+b.dataset.review)));
 }
@@ -577,8 +609,15 @@ async function finishQuiz() {
   const r = await api(`/api/quizzes/${state.quiz.id}/finish`, { method: "POST" });
   const weak = r.topics.filter((t) => t.weak);
   $("#q-progress").textContent = "Результат";
+  const g = r.game;
+  renderGame(g);
   $("#q-body").innerHTML = `
     <div class="result-big">${r.correct} / ${r.total}</div>
+    ${g ? `<div class="reward">
+      <span class="reward-points">+${r.earned} ${plural(r.earned, "очко", "очка", "очков")}</span>
+      <span class="reward-streak">🔥 серия ${g.streak} ${plural(g.streak, "день", "дня", "дней")}</span>
+      ${r.level_up ? `<span class="reward-level">Новый уровень: ${g.level}!</span>` : ""}
+    </div>` : ""}
     ${r.open ? `<p class="muted small">Устный зачёт: за каждый ответ — балл от 0 до 1 по оценке ИИ. Итог: ${Math.round((r.score ?? 0) * 100)}%</p>` : ""}
     <p>${weak.length ? "Слабые темы — они поставлены на повторение в плане:" : "Слабых тем нет, отличная работа!"}</p>
     <ul>${weak.map((t) => `<li>${esc(t.title)} (${t.correct}/${t.total})</li>`).join("")}</ul>
@@ -657,6 +696,7 @@ async function start() {
   $("#user-name").textContent = me.name;
   $("#user-avatar").textContent = initial(me.name);
   $("#lang").value = me.lang;
+  loadGame();
   await loadSubjects();
   const id = me.current_subject_id && state.subjects.some((s) => s.id === me.current_subject_id)
     ? me.current_subject_id : state.subjects[0]?.id;
