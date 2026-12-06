@@ -563,7 +563,7 @@ async def ask_count(msg: Message, user, kind: str):
         await msg.answer(t("no_subject", user.lang))
         return
     default = svc.DEFAULT_N.get(kind, 10)
-    counts = sorted({5, 10, 15, 20, default})
+    counts = sorted({5, 10, 15, 20, svc.MAX_N, default})
     key = "count_oral" if subj.exam_format == "oral" else "count_test"
     await msg.answer(t(key, user.lang, kind=t(f"kind_{kind}", user.lang), d=default),
                      reply_markup=kb([((f"• {n} •" if n == default else str(n)), f"qn:{kind}:{n}") for n in counts],

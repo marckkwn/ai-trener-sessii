@@ -169,11 +169,11 @@ TEXTS = {
     "kind_extra": {"ru": "Ещё тест (новые вопросы)", "kk": "Тағы тест (жаңа сұрақтар)"},
     "kind_review": {"ru": "Повторение слабых тем", "kk": "Әлсіз тақырыптарды қайталау"},
     "kind_final": {"ru": "Итоговый тест", "kk": "Қорытынды тест"},
-    "count_test": {"ru": "<b>{kind}</b>\nСколько вопросов? (обычно {d})",
-                   "kk": "<b>{kind}</b>\nҚанша сұрақ? (әдетте {d})"},
-    "count_oral": {"ru": "<b>{kind}</b> — устный зачёт\nСколько вопросов? (обычно {d})\n"
+    "count_test": {"ru": "<b>{kind}</b>\nСколько вопросов? (обычно {d}, можно до 30)",
+                   "kk": "<b>{kind}</b>\nҚанша сұрақ? (әдетте {d}, 30-ға дейін)"},
+    "count_oral": {"ru": "<b>{kind}</b> — устный зачёт\nСколько вопросов? (обычно {d}, можно до 30)\n"
                          "На каждый отвечайте текстом или голосовым сообщением.",
-                   "kk": "<b>{kind}</b> — ауызша сынақ\nҚанша сұрақ? (әдетте {d})\n"
+                   "kk": "<b>{kind}</b> — ауызша сынақ\nҚанша сұрақ? (әдетте {d}, 30-ға дейін)\n"
                          "Әрқайсысына мәтінмен немесе дауыстық хабарламамен жауап беріңіз."},
     "open_hint": {"ru": "✍️ Напишите ответ или 🎤 отправьте голосовое сообщение.",
                   "kk": "✍️ Жауапты жазыңыз немесе 🎤 дауыстық хабарлама жіберіңіз."},
@@ -336,8 +336,8 @@ EN = {
     "kind_extra": "One more quiz (new questions)",
     "kind_review": "Weak topics review",
     "kind_final": "Final quiz",
-    "count_test": "<b>{kind}</b>\nHow many questions? (usually {d})",
-    "count_oral": ("<b>{kind}</b> — oral exam\nHow many questions? (usually {d})\n"
+    "count_test": "<b>{kind}</b>\nHow many questions? (usually {d}, up to 30)",
+    "count_oral": ("<b>{kind}</b> — oral exam\nHow many questions? (usually {d}, up to 30)\n"
                    "Answer each one in text or with a voice message."),
     "open_hint": "✍️ Type your answer or 🎤 send a voice message.",
     "open_checking": "Checking your answer against the lecture…",
