@@ -459,12 +459,12 @@ function renderQuestion() {
 
 // ---------- Открытый вопрос (устный зачёт): ответ текстом или голосом ----------
 
-function renderOpenQuestion(q) {
+function renderOpenQuestion(q, prefill = "") {
   $("#q-body").innerHTML = `
     <div class="q-topic">${esc(q.topic)}</div>
     <div class="q-text">${esc(q.text)}</div>
     <div id="open-input">
-      <textarea id="open-text" rows="5" placeholder="Ответьте своими словами, как на зачёте…"></textarea>
+      <textarea id="open-text" rows="5" placeholder="Ответьте своими словами, как на зачёте…">${esc(prefill)}</textarea>
       <div class="open-actions">
         <button class="btn" id="open-send">Ответить</button>
         <button class="btn secondary" id="open-rec">🎤 Ответить голосом</button>
@@ -575,9 +575,12 @@ function showOpenResult(res) {
     <div class="your-answer"><span class="muted small">${res.transcript ? "Ваш ответ (расшифровка голосового)" : "Ваш ответ"}</span>
       <div>${esc(res.user_text)}</div></div>`;
   $("#q-feedback").innerHTML = `
-    <div class="feedback muted">Ответ сохранён. Оценки и эталонные ответы — в конце теста.</div>
-    <button class="btn" id="q-next">${last ? "Завершить и проверить" : "Дальше"}</button>`;
+    <div class="feedback muted">Ответ сохранён. Оценки и эталонные ответы — в конце теста.
+      ${res.transcript ? "<br>Если голос распознан неверно — исправьте текст или запишите ответ заново." : ""}</div>
+    <button class="btn" id="q-next">${last ? "Завершить и проверить" : "Дальше"}</button>
+    <button class="btn ghost" id="q-edit">✏️ Исправить ответ</button>`;
   $("#q-next").onclick = () => (last ? finishQuiz() : (state.qIndex++, renderQuestion()));
+  $("#q-edit").onclick = () => renderOpenQuestion(state.quiz.questions[state.qIndex], res.user_text);
 }
 
 function openAnswersHtml(answers) {
