@@ -43,6 +43,18 @@ async def main():
     assert sqlite3.connect(DB).execute("SELECT exam_format FROM subjects WHERE id=99").fetchone()[0] == "test"
 
     u = svc.get_or_create_user(42, "Студент")
+    calls = {"gen": 0, "grade": 0}
+    orig_gen, orig_grade = svc.ai.generate_questions, svc.ai.grade_open_answers
+
+    async def counted_gen(*a, **kw):
+        calls["gen"] += 1
+        return await orig_gen(*a, **kw)
+
+    async def counted_grade(*a, **kw):
+        calls["grade"] += 1
+        return await orig_grade(*a, **kw)
+
+    svc.ai.generate_questions, svc.ai.grade_open_answers = counted_gen, counted_grade
 
     # --- Обычный тест: количество вопросов и «Пройти ещё» ---
     s = svc.create_subject(u.id, "Экономика", date.today() + timedelta(days=5))
@@ -50,8 +62,26 @@ async def main():
     svc.build_plan(u.id, s.id)
     quiz = await svc.create_quiz(u.id, s.id, "daily")
     assert len(quiz.questions) == 10, len(quiz.questions)
+    assert calls["gen"] == 1
+    # Второй тест берётся из запаса, сгенерированного с первым, — без запроса к ИИ
     quiz7 = await svc.create_quiz(u.id, s.id, "daily", 7)
-    assert len(quiz7.questions) == 7
+    assert len(quiz7.questions) == 7 and calls["gen"] == 1, calls
+    assert not {q.id for q in quiz7.questions} & {q.id for q in quiz.questions}
+    # Запас (3 вопроса) не скрыт за API
+    from app.db import Quiz, SessionLocal
+    with SessionLocal() as db:
+        pool = db.query(Quiz).filter_by(subject_id=s.id, kind=svc.POOL_KIND).one()
+        pool_id, pool_q = pool.id, pool.questions[0].id
+    for bad_call in (lambda: svc.get_quiz(u.id, pool_id), lambda: svc.finish_quiz(u.id, pool_id),
+                     lambda: svc.answer_question(u.id, pool_q, 0)):
+        try:
+            bad_call()
+            raise AssertionError("запас вопросов не должен быть доступен как тест")
+        except svc.UserError:
+            pass
+    # 5 вопросов: 3 из запаса + 2 новых (и ещё запас на следующий раз)
+    q5 = await svc.create_quiz(u.id, s.id, "daily", 5)
+    assert len(q5.questions) == 5 and calls["gen"] == 2, calls
     for q in quiz.questions:
         svc.answer_question(u.id, q.id, q.correct)
     assert svc.finish_quiz(u.id, quiz.id)["correct"] == 10
@@ -75,19 +105,31 @@ async def main():
         raise AssertionError("на открытый вопрос нельзя ответить вариантом")
     except svc.UserError:
         pass
+    # Ответы сохраняются без ИИ; оценка — одним запросом при завершении
     good = await svc.answer_open(u.id, oq.questions[0].id, oq.questions[0].explanation)
-    assert good.score == 1.0, good.score
+    assert good.score is None and good.user_text and good.just_answered
+    again = await svc.answer_open(u.id, oq.questions[0].id, "другой ответ")
+    assert not again.just_answered and again.user_text == oq.questions[0].explanation
     bad = await svc.answer_open(u.id, oq.questions[1].id, "не знаю")
-    assert bad.score == 0.0
+    assert bad.score is None
     try:
         await svc.answer_voice(u.id, oq.questions[2].id, b"OggS...", "audio/ogg")
         raise AssertionError("голосовое в mock должно давать понятную ошибку")
     except svc.UserError as e:
         print("Голос в mock:", e)
+    try:
+        svc.finish_quiz(u.id, oq.id)
+        raise AssertionError("нельзя завершить, пока ответы не проверены")
+    except svc.UserError:
+        pass
+    assert calls["grade"] == 0
+    assert await svc.grade_pending(u.id, oq.id) == 2 and calls["grade"] == 1, calls
+    assert await svc.grade_pending(u.id, oq.id) == 0 and calls["grade"] == 1  # повторно не тратит запрос
     res = svc.finish_quiz(u.id, oq.id)
     assert res["open"] and res["total"] == 2 and res["correct"] == 1, res
     prof = svc.user_profile(u.id)
     assert prof["stats"]["answered"] == 12, prof["stats"]
+    svc.ai.generate_questions, svc.ai.grade_open_answers = orig_gen, orig_grade
 
     svc.set_exam_format(u.id, o.id, "test")
     assert svc.subject_overview(u.id, o.id)["exam_format"] == "test"
