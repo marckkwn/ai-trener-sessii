@@ -273,7 +273,7 @@ async function showProfile() {
       <div class="avatar big-avatar">${esc(initial(p.user.name))}</div>
       <div class="profile-id">
         <h1>${esc(p.user.name || "Студент")}</h1>
-        <div class="muted">${account} · с нами с ${since} · язык ответов ИИ: ${p.user.lang === "kk" ? "қазақша" : "русский"}</div>
+        <div class="muted">${account} · с нами с ${since} · язык ответов ИИ: ${({ kk: "қазақша", en: "английский" })[p.user.lang] || "русский"}</div>
       </div>
       <div class="readiness ring" style="--p:${s.readiness}">
         <div class="readiness-num">${s.readiness}%</div>
