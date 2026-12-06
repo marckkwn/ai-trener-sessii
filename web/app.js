@@ -475,7 +475,7 @@ function renderOpenQuestion(q) {
   $("#open-send").onclick = (e) => withBusy(e.target, async () => {
     const text = $("#open-text").value.trim();
     if (!text) throw new Error("Напишите ответ или запишите голосовое");
-    e.target.textContent = "ИИ проверяет ответ…";
+    e.target.textContent = "Сохраняю…";
     const res = await api(`/api/questions/${q.id}/open`, { method: "POST", body: { text } });
     showOpenResult(res);
   });
@@ -511,7 +511,7 @@ async function toggleRecording(q) {
     const blob = new Blob(rec.chunks, { type: rec.recorder.mimeType || "audio/webm" });
     await withBusy(btn, async () => {
       $("#rec-status").textContent = "";
-      btn.textContent = "Расшифровываю и проверяю…";
+      btn.textContent = "Расшифровываю…";
       $("#open-send").disabled = true;
       try {
         const wav = await toWav(blob);
@@ -568,21 +568,27 @@ function scoreClass(score) {
   return score >= 0.85 ? "good" : score >= 0.6 ? "ok" : "weak";
 }
 
+// Ответ сохранён; оценки ИИ ставит всем ответам сразу, когда тест завершён (так тратится один запрос, а не десять).
 function showOpenResult(res) {
   const last = state.qIndex === state.quiz.questions.length - 1;
-  const pctScore = Math.round((res.score ?? 0) * 100);
   $("#open-input").innerHTML = `
     <div class="your-answer"><span class="muted small">${res.transcript ? "Ваш ответ (расшифровка голосового)" : "Ваш ответ"}</span>
       <div>${esc(res.user_text)}</div></div>`;
   $("#q-feedback").innerHTML = `
-    <div class="feedback">
-      <div class="open-score ${scoreClass(res.score)}">${pctScore}%</div>
-      <div>${esc(res.feedback)}</div>
-      <div class="reference"><b>Эталонный ответ:</b> ${esc(res.reference)}</div>
-      ${res.source ? `<div class="muted small">Источник: ${esc(res.source)}</div>` : ""}
-    </div>
-    <button class="btn" id="q-next">${last ? "Завершить" : "Дальше"}</button>`;
+    <div class="feedback muted">Ответ сохранён. Оценки и эталонные ответы — в конце теста.</div>
+    <button class="btn" id="q-next">${last ? "Завершить и проверить" : "Дальше"}</button>`;
   $("#q-next").onclick = () => (last ? finishQuiz() : (state.qIndex++, renderQuestion()));
+}
+
+function openAnswersHtml(answers) {
+  return answers.map((a, n) => `
+    <div class="feedback">
+      <b>${n + 1}. ${esc(a.text)}</b><br>
+      ${a.score == null ? "—" : `<span class="open-score inline ${scoreClass(a.score)}">${Math.round(a.score * 100)}%</span>`}
+      Ваш ответ: ${a.user_text ? esc(a.user_text) : "—"}<br>
+      ${a.feedback ? `<i>${esc(a.feedback)}</i><br>` : ""}
+      <span class="muted small"><b>Эталон:</b> ${esc(a.reference)}${a.source ? " · " + esc(a.source) : ""}</span>
+    </div>`).join("");
 }
 
 async function answer(i) {
@@ -607,13 +613,17 @@ async function answer(i) {
 
 async function finishQuiz() {
   const btn = $("#q-next");
-  if (btn) btn.disabled = true;  // защита от двойного нажатия «Завершить»
+  const label = btn?.textContent;
+  if (btn) {
+    btn.disabled = true;  // защита от двойного нажатия «Завершить»
+    if (state.quiz.questions.some((q) => q.kind === "open")) btn.textContent = "ИИ проверяет ответы…";
+  }
   let r;
   try {
     r = await api(`/api/quizzes/${state.quiz.id}/finish`, { method: "POST" });
   } catch (e) {
     toast(e.message);
-    if (btn) btn.disabled = false;
+    if (btn) { btn.disabled = false; btn.textContent = label; }
     return;
   }
   const weak = r.topics.filter((t) => t.weak);
@@ -630,6 +640,7 @@ async function finishQuiz() {
     ${r.open ? `<p class="muted small">Устный зачёт: за каждый ответ — балл от 0 до 1 по оценке ИИ. Итог: ${Math.round((r.score ?? 0) * 100)}%</p>` : ""}
     <p>${weak.length ? "Слабые темы — они поставлены на повторение в плане:" : "Слабых тем нет, отличная работа!"}</p>
     <ul>${weak.map((t) => `<li>${esc(t.title)} (${t.correct}/${t.total})</li>`).join("")}</ul>
+    ${r.answers ? `<h3>Разбор ответов</h3>${openAnswersHtml(r.answers)}` : ""}
     <div class="open-actions">
       <button class="btn" id="q-more">Пройти ещё</button>
       <button class="btn ghost" id="q-done">Готово</button>
