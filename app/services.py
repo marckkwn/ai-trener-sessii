@@ -396,7 +396,10 @@ def answer_question(user_id: int, question_id: int, answer: int) -> Question:
             raise UserError("Этот тест уже завершён.")
         if q.kind == "open":
             raise UserError("На этот вопрос нужно ответить своими словами.")
-        if q.user_answer is None:
+        if not 0 <= int(answer) < len(q.options or []):
+            raise UserError("Такого варианта ответа нет.")
+        q.just_answered = q.user_answer is None  # False — повторное нажатие на уже отвеченный вопрос
+        if q.just_answered:
             q.user_answer = int(answer)
             s.commit()
         return q
@@ -477,7 +480,7 @@ def finish_quiz(user_id: int, quiz_id: int) -> dict:
 
             today = date.today()
             day = s.scalar(select(PlanDay).where(PlanDay.subject_id == quiz.subject_id, PlanDay.day == today))
-            if day and quiz.kind in ("daily", "final"):
+            if day and answered and quiz.kind in ("daily", "final"):
                 day.done = True
             weak_ids = [tid for tid, m in per_topic.items() if sum(m) / len(m) < WEAK]
             if weak_ids:
@@ -583,6 +586,9 @@ def game_stats(user_id: int) -> dict:
             Question.quiz_id.in_([q.id for q in quizzes]),
             or_(Question.user_answer.is_not(None), Question.score.is_not(None))))) if quizzes else []
         plan_done = len(s.scalars(select(PlanDay.id).where(PlanDay.subject_id.in_(subj_ids), PlanDay.done)).all())
+    # тест без единого ответа (закрыли сразу) не даёт ни очков, ни дня серии
+    with_answers = {q.quiz_id for q in questions}
+    quizzes = [q for q in quizzes if q.id in with_answers]
     points = round(POINTS_PER_CORRECT * sum(q.mark for q in questions)
                    + POINTS_PER_QUIZ * len(quizzes) + POINTS_PER_PLAN_DAY * plan_done)
     days = {q.finished_at.date() for q in quizzes}
@@ -613,7 +619,7 @@ def user_profile(user_id: int) -> dict:
     correct = _num(sum(sum(v) for v in per_quiz.values()))
     answered = len(questions)
 
-    days_with_tests = {q.finished_at.date() for q in quizzes}
+    days_with_tests = {q.finished_at.date() for q in quizzes if q.id in per_quiz}
     streak = _streak(days_with_tests, today)
 
     status_counts = {"good": 0, "ok": 0, "weak": 0, "new": 0}

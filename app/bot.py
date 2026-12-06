@@ -724,6 +724,8 @@ async def cb_answer(cb: CallbackQuery, state: FSMContext):
         await cb.answer(str(e), show_alert=True)
         return
     await cb.answer()
+    if not getattr(q, "just_answered", True):
+        return  # двойное нажатие: вопрос уже отвечен, следующий уже отправлен
     verdict = t("right", user.lang) if q.user_answer == q.correct else t(
         "wrong", user.lang, answer=f"{LETTERS[q.correct]}) {esc(q.options[q.correct])}")
     src = svc.chunk_source(q.source_chunk_id)
