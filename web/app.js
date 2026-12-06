@@ -414,7 +414,7 @@ const DEFAULT_N = { daily: 10, extra: 10, review: 10, final: 15 };
 function showCountPicker(kind) {
   const oral = state.overview?.exam_format === "oral";
   const def = DEFAULT_N[kind] || 10;
-  const counts = [...new Set([5, 10, 15, 20, def])].sort((a, b) => a - b);
+  const counts = [...new Set([5, 10, 15, 20, 30, 50, def])].sort((a, b) => a - b);
   $("#quiz").hidden = false;
   $("#q-progress").textContent = QUIZ_TITLES[kind] || "Тест";
   $("#q-body").innerHTML = `
@@ -422,10 +422,10 @@ function showCountPicker(kind) {
     <p class="muted small">${oral
       ? "Устный зачёт: открытые вопросы, отвечайте своими словами — текстом или голосом. ИИ сверит ответ с лекцией."
       : "Вопросы с 4 вариантами ответа по вашим лекциям."}
-      ${kind === "extra" ? " Вопросы не повторяют уже пройденные." : ""}</p>
+      ${kind === "extra" ? " Вопросы не повторяют уже пройденные." : ""} Можно ввести своё число — до 100.</p>
     <div class="count-pick">${counts.map((n) =>
       `<button class="count ${n === def ? "active" : ""}" data-n="${n}">${n}</button>`).join("")}
-      <input id="q-count" type="number" min="3" max="30" value="${def}" title="Своё число (3–30)">
+      <input id="q-count" type="number" min="3" max="100" value="${def}" title="Своё число (3–100)">
     </div>
     <button class="btn" id="q-start">Начать</button>`;
   document.querySelectorAll(".count").forEach((b) => (b.onclick = () => {
@@ -435,7 +435,7 @@ function showCountPicker(kind) {
   $("#q-count").oninput = () => document.querySelectorAll(".count").forEach((x) =>
     x.classList.toggle("active", x.dataset.n === $("#q-count").value));
   $("#q-start").onclick = (e) => withBusy(e.target, async () => {
-    const n = Math.max(3, Math.min(30, parseInt($("#q-count").value, 10) || def));
+    const n = Math.max(3, Math.min(100, parseInt($("#q-count").value, 10) || def));
     e.target.textContent = "ИИ составляет вопросы…";
     state.quiz = await api(`/api/subjects/${state.current}/quiz`, { method: "POST", body: { kind, n } });
     state.qIndex = 0;
