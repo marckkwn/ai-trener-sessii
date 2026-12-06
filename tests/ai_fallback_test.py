@@ -86,11 +86,15 @@ async def main():
     assert r.text == "ответ от groq", r
 
     # 5. Голос: Gemini исчерпан → Groq Whisper
-    async def fake_whisper(data, mime, lang):
+    seen = {}
+
+    async def fake_whisper(data, mime, lang, question=""):
+        seen["question"] = question
         return "Қазақстан тәуелсіз"
     ai._groq_transcribe = fake_whisper
     ai._cooling.clear()
-    assert await ai.transcribe_audio(b"OggS", "audio/ogg", "kk") == "Қазақстан тәуелсіз"
+    assert await ai.transcribe_audio(b"OggS", "audio/ogg", "kk", "Когда Казахстан стал независимым?") == "Қазақстан тәуелсіз"
+    assert seen["question"] == "Когда Казахстан стал независимым?", seen  # вопрос — подсказка для терминов
 
     # 6. Пакетная проверка: один запрос на все ответы, оценка обрезается до 0..100, пустой ответ без ИИ
     LIMITED.clear()

@@ -70,7 +70,7 @@ async def main():
     # Запас (3 вопроса) не скрыт за API
     from app.db import Quiz, SessionLocal
     with SessionLocal() as db:
-        pool = db.query(Quiz).filter_by(subject_id=s.id, kind=svc.POOL_KIND).one()
+        pool = db.query(Quiz).filter_by(subject_id=s.id, kind=svc.pool_kind("ru")).one()
         pool_id, pool_q = pool.id, pool.questions[0].id
     for bad_call in (lambda: svc.get_quiz(u.id, pool_id), lambda: svc.finish_quiz(u.id, pool_id),
                      lambda: svc.answer_question(u.id, pool_q, 0)):
@@ -82,6 +82,11 @@ async def main():
     # 5 вопросов: 3 из запаса + 2 новых (и ещё запас на следующий раз)
     q5 = await svc.create_quiz(u.id, s.id, "daily", 5)
     assert len(q5.questions) == 5 and calls["gen"] == 2, calls
+    # Сменили язык — запас на русском не подходит: вопросы составляются заново на новом языке
+    svc.set_lang(u.id, "en")
+    q_en = await svc.create_quiz(u.id, s.id, "daily", 5)
+    assert len(q_en.questions) == 5 and calls["gen"] == 3, calls
+    svc.set_lang(u.id, "ru")
     for q in quiz.questions:
         svc.answer_question(u.id, q.id, q.correct)
     assert svc.finish_quiz(u.id, quiz.id)["correct"] == 10
@@ -110,6 +115,10 @@ async def main():
     assert good.score is None and good.user_text and good.just_answered
     again = await svc.answer_open(u.id, oq.questions[0].id, "другой ответ")
     assert not again.just_answered and again.user_text == oq.questions[0].explanation
+    # Студент исправляет ответ (голос распознан неверно): до проверки засчитывается последний вариант
+    fixed = await svc.answer_open(u.id, oq.questions[0].id, "исправленный ответ", replace=True)
+    assert fixed.just_answered and fixed.user_text == "исправленный ответ"
+    good = await svc.answer_open(u.id, oq.questions[0].id, oq.questions[0].explanation, replace=True)
     bad = await svc.answer_open(u.id, oq.questions[1].id, "не знаю")
     assert bad.score is None
     try:
@@ -125,6 +134,12 @@ async def main():
     assert calls["grade"] == 0
     assert await svc.grade_pending(u.id, oq.id) == 2 and calls["grade"] == 1, calls
     assert await svc.grade_pending(u.id, oq.id) == 0 and calls["grade"] == 1  # повторно не тратит запрос
+    try:  # после проверки ответ уже не заменить
+        await svc.answer_open(u.id, oq.questions[0].id, "поздно", replace=True)
+        q0 = svc.get_quiz(u.id, oq.id).questions[0]
+        assert q0.user_text == oq.questions[0].explanation, q0.user_text
+    except svc.UserError:
+        pass
     res = svc.finish_quiz(u.id, oq.id)
     assert res["open"] and res["total"] == 2 and res["correct"] == 1, res
     prof = svc.user_profile(u.id)
