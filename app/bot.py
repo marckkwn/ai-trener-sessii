@@ -29,6 +29,12 @@ class NewSubject(StatesGroup):
     exam_format = State()
 
 
+class EditSubject(StatesGroup):
+    """Ждём новое название или новую дату экзамена для выбранного предмета."""
+    title = State()
+    exam_date = State()
+
+
 class OpenAnswer(StatesGroup):
     """Ждём ответ на открытый вопрос устного зачёта — текстом или голосовым."""
     wait = State()
@@ -183,16 +189,51 @@ async def cb_set_format(cb: CallbackQuery):
     await cb.message.answer(t("format_is", user.lang, fmt=t(f"fmt_{fmt}", user.lang)))
 
 
-@router.message(Command("subjects"))
-async def cmd_subjects(msg: Message):
-    user = _user(msg)
+async def show_subjects(msg: Message, user):
     subjects = svc.list_subjects(user.id)
     if not subjects:
-        await msg.answer(t("subjects_none", user.lang))
+        await msg.answer(t("subjects_none", user.lang),
+                         reply_markup=kb([(t("btn_new_subject", user.lang), "snew")]))
         return
     rows = [[(("• " if s.id == user.current_subject_id else "") + f"{s.title} ({s.exam_date:%d.%m})",
               f"subj:{s.id}")] for s in subjects]
-    await msg.answer(t("subjects_title", user.lang), reply_markup=kb(*rows))
+    rows.append([(t("btn_new_subject", user.lang), "snew")])
+    await msg.answer(t("subjects_title", user.lang) + "\n" + t("subjects_manage", user.lang), reply_markup=kb(*rows))
+
+
+@router.message(Command("subjects"))
+async def cmd_subjects(msg: Message):
+    await show_subjects(msg, _user(msg))
+
+
+@router.callback_query(F.data == "slist")
+async def cb_subjects(cb: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await cb.answer()
+    await show_subjects(cb.message, _user(cb))
+
+
+@router.callback_query(F.data == "snew")
+async def cb_new_subject(cb: CallbackQuery, state: FSMContext):
+    user = _user(cb)
+    await cb.answer()
+    await state.set_state(NewSubject.title)
+    await cb.message.answer(t("ask_title", user.lang))
+
+
+def subject_card(user, subj) -> tuple[str, object]:
+    """Карточка предмета: сведения и кнопки управления."""
+    ov = svc.subject_overview(user.id, subj.id)
+    text = t("subject_card", user.lang, title=esc(subj.title), date=f"{subj.exam_date:%d.%m.%Y}",
+             days=(subj.exam_date - date.today()).days,
+             fmt=t(f"fmt_{subj.exam_format or 'test'}", user.lang),
+             topics=len(ov.get("topics", [])), materials=len(ov.get("materials", [])))
+    sid = subj.id
+    markup = kb([(t("btn_test", user.lang), "quiz:daily")],
+                [(t("btn_rename", user.lang), f"sren:{sid}"), (t("btn_edit_date", user.lang), f"sdate:{sid}")],
+                [(t("btn_format", user.lang), "fmtmenu")],
+                [(t("btn_delete", user.lang), f"sdel:{sid}"), (t("btn_back_subjects", user.lang), "slist")])
+    return text, markup
 
 
 @router.callback_query(F.data.startswith("subj:"))
@@ -205,10 +246,118 @@ async def cb_subject(cb: CallbackQuery):
         return
     svc.set_current_subject(user.id, subj.id)
     await cb.answer()
-    await cb.message.answer(t("subject_selected", user.lang, title=esc(subj.title)) + "\n"
-                            + t("format_is", user.lang, fmt=t(f"fmt_{subj.exam_format or 'test'}", user.lang)),
-                            reply_markup=kb([(t("btn_format", user.lang), "fmtmenu")],
-                                            [(t("btn_test", user.lang), "quiz:daily")]))
+    text, markup = subject_card(user, subj)
+    await cb.message.answer(t("subject_selected", user.lang, title=esc(subj.title)) + "\n\n" + text,
+                            reply_markup=markup)
+
+
+@router.message(Command("edit"))
+async def cmd_edit(msg: Message):
+    """Карточка текущего предмета с кнопками редактирования."""
+    user = _user(msg)
+    subj = svc.current_subject(user.id)
+    if not subj:
+        await show_subjects(msg, user)
+        return
+    text, markup = subject_card(user, subj)
+    await msg.answer(text, reply_markup=markup)
+
+
+async def _subject_from_cb(cb: CallbackQuery, user):
+    try:
+        return svc.get_subject(user.id, int(cb.data.split(":")[1]))
+    except (svc.UserError, ValueError, IndexError):
+        await cb.answer(t("subjects_none", user.lang), show_alert=True)
+        return None
+
+
+@router.callback_query(F.data.startswith("sren:"))
+async def cb_rename(cb: CallbackQuery, state: FSMContext):
+    user = _user(cb)
+    subj = await _subject_from_cb(cb, user)
+    if not subj:
+        return
+    await cb.answer()
+    await state.set_state(EditSubject.title)
+    await state.update_data(edit_subject_id=subj.id)
+    await cb.message.answer(t("ask_new_title", user.lang, title=esc(subj.title)))
+
+
+@router.message(EditSubject.title, F.text & ~F.text.startswith("/"))
+async def edit_title(msg: Message, state: FSMContext):
+    user = _user(msg)
+    sid = (await state.get_data()).get("edit_subject_id")
+    try:
+        subj = svc.rename_subject(user.id, sid, msg.text)
+    except svc.UserError as e:
+        await send_error(msg, user.lang, e)
+        return  # ждём название ещё раз
+    await state.clear()
+    text, markup = subject_card(user, subj)
+    await msg.answer(t("renamed", user.lang, title=esc(subj.title)) + "\n\n" + text, reply_markup=markup)
+
+
+@router.callback_query(F.data.startswith("sdate:"))
+async def cb_edit_date(cb: CallbackQuery, state: FSMContext):
+    user = _user(cb)
+    subj = await _subject_from_cb(cb, user)
+    if not subj:
+        return
+    await cb.answer()
+    await state.set_state(EditSubject.exam_date)
+    await state.update_data(edit_subject_id=subj.id)
+    await cb.message.answer(t("ask_new_date", user.lang, date=f"{subj.exam_date:%d.%m.%Y}"))
+
+
+@router.message(EditSubject.exam_date, F.text & ~F.text.startswith("/"))
+async def edit_date(msg: Message, state: FSMContext):
+    user = _user(msg)
+    sid = (await state.get_data()).get("edit_subject_id")
+    try:
+        exam = datetime.strptime(msg.text.strip(), "%d.%m.%Y").date()
+    except ValueError:
+        await msg.answer(t("bad_date", user.lang))
+        return
+    if exam <= date.today():
+        await send_error(msg, user.lang, svc.UserError(t("date_past", user.lang)))
+        return
+    try:
+        subj = svc.set_exam_date(user.id, sid, exam)
+    except svc.UserError as e:
+        await send_error(msg, user.lang, e)
+        return
+    await state.clear()
+    text, markup = subject_card(user, subj)
+    await msg.answer(t("date_changed", user.lang, title=esc(subj.title), date=f"{exam:%d.%m.%Y}") + "\n\n" + text,
+                     reply_markup=markup)
+
+
+@router.callback_query(F.data.startswith("sdel:"))
+async def cb_delete(cb: CallbackQuery):
+    user = _user(cb)
+    subj = await _subject_from_cb(cb, user)
+    if not subj:
+        return
+    await cb.answer()
+    await cb.message.answer(t("confirm_delete", user.lang, title=esc(subj.title)),
+                            reply_markup=kb([(t("btn_yes_delete", user.lang), f"sdelok:{subj.id}"),
+                                             (t("btn_no", user.lang), f"subj:{subj.id}")]))
+
+
+@router.callback_query(F.data.startswith("sdelok:"))
+async def cb_delete_ok(cb: CallbackQuery, state: FSMContext):
+    user = _user(cb)
+    subj = await _subject_from_cb(cb, user)
+    if not subj:
+        return
+    svc.delete_subject(user.id, subj.id)
+    await state.clear()
+    await cb.answer()
+    try:
+        await cb.message.edit_text(t("deleted", user.lang, title=esc(subj.title)), reply_markup=None)
+    except Exception:
+        await cb.message.answer(t("deleted", user.lang, title=esc(subj.title)))
+    await show_subjects(cb.message, svc.get_user(user.id))
 
 
 # ---------- Загрузка материалов ----------
@@ -650,6 +799,7 @@ async def setup_commands(bot: Bot):
             ("review", "Повторить слабые темы"), ("final", "Итоговый тест"),
             ("quiz", "Викторина для Quizizz по темам"), ("import", "Свои вопросы в викторину"),
             ("quizzes", "Последняя викторина"), ("subjects", "Мои предметы"),
+            ("edit", "Изменить или удалить предмет"),
             ("web", "Открыть веб-приложение"), ("lang", "Язык / Тіл"), ("cancel", "Отмена")]
     try:
         await bot.set_my_commands([BotCommand(command=c, description=d) for c, d in cmds])

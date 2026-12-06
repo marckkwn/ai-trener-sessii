@@ -80,6 +80,38 @@ def set_exam_format(user_id: int, subject_id: int, exam_format: str) -> None:
         s.commit()
 
 
+def rename_subject(user_id: int, subject_id: int, title: str) -> Subject:
+    get_subject(user_id, subject_id)
+    title = (title or "").strip()[:200]
+    if not title:
+        raise UserError("Название предмета не может быть пустым.")
+    with SessionLocal() as s:
+        subj = s.get(Subject, subject_id)
+        subj.title = title
+        s.commit()
+        return subj
+
+
+def set_exam_date(user_id: int, subject_id: int, exam_date: date) -> Subject:
+    """Меняет дату экзамена; если план уже был, пересобирает его под новую дату."""
+    get_subject(user_id, subject_id)
+    if exam_date <= date.today():
+        raise UserError("Дата экзамена должна быть в будущем.")
+    with SessionLocal() as s:
+        subj = s.get(Subject, subject_id)
+        subj.exam_date = exam_date
+        # дни плана, которые теперь после экзамена, больше не нужны
+        for d in s.scalars(select(PlanDay).where(PlanDay.subject_id == subject_id, PlanDay.day >= exam_date)):
+            s.delete(d)
+        s.commit()
+    if has_plan(subject_id):
+        try:
+            build_plan(user_id, subject_id)
+        except UserError:
+            pass  # например, все темы уже выучены — старый план просто остаётся
+    return get_subject(user_id, subject_id)
+
+
 def list_subjects(user_id: int) -> list[Subject]:
     with SessionLocal() as s:
         return list(s.scalars(select(Subject).where(Subject.user_id == user_id).order_by(Subject.exam_date)))
