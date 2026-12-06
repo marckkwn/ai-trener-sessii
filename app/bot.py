@@ -77,18 +77,24 @@ async def send_error(msg: Message, lang: str, err: Exception):
 async def cmd_start(msg: Message, state: FSMContext):
     await state.clear()
     _user(msg)
-    await msg.answer(t("choose_lang", "ru"), reply_markup=kb([("Русский", "lang:ru"), ("Қазақша", "lang:kk")]))
+    await msg.answer(t("choose_lang", "ru"), reply_markup=lang_kb())
+
+
+def lang_kb():
+    return kb([("Русский", "lang:ru"), ("Қазақша", "lang:kk"), ("English", "lang:en")])
 
 
 @router.message(Command("lang"))
 async def cmd_lang(msg: Message):
-    await msg.answer(t("choose_lang", "ru"), reply_markup=kb([("Русский", "lang:ru"), ("Қазақша", "lang:kk")]))
+    await msg.answer(t("choose_lang", "ru"), reply_markup=lang_kb())
 
 
 @router.callback_query(F.data.startswith("lang:"))
 async def cb_lang(cb: CallbackQuery):
     user = _user(cb)
     lang = cb.data.split(":")[1]
+    if lang not in svc.LANGS:
+        lang = "ru"
     svc.set_lang(user.id, lang)
     await cb.answer()
     await cb.message.answer(t("welcome", lang), reply_markup=kb([(t("btn_web", lang), "web")]))
@@ -800,7 +806,7 @@ async def setup_commands(bot: Bot):
             ("quiz", "Викторина для Quizizz по темам"), ("import", "Свои вопросы в викторину"),
             ("quizzes", "Последняя викторина"), ("subjects", "Мои предметы"),
             ("edit", "Изменить или удалить предмет"),
-            ("web", "Открыть веб-приложение"), ("lang", "Язык / Тіл"), ("cancel", "Отмена")]
+            ("web", "Открыть веб-приложение"), ("lang", "Язык / Тіл / Language"), ("cancel", "Отмена")]
     try:
         await bot.set_my_commands([BotCommand(command=c, description=d) for c, d in cmds])
     except Exception:

@@ -38,7 +38,7 @@ class User(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     tg_id: Mapped[int] = mapped_column(BigInteger, unique=True, index=True)
     name: Mapped[str] = mapped_column(String(200), default="")
-    lang: Mapped[str] = mapped_column(String(2), default="ru")  # ru | kk
+    lang: Mapped[str] = mapped_column(String(2), default="ru")  # ru | kk | en
     current_subject_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
     subjects: Mapped[list["Subject"]] = relationship(back_populates="user", cascade="all, delete-orphan")

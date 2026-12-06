@@ -34,6 +34,9 @@ def get_or_create_user(tg_id: int, name: str = "") -> User:
         return user
 
 
+LANGS = ("ru", "kk", "en")
+
+
 def get_user(user_id: int) -> User | None:
     with SessionLocal() as s:
         return s.get(User, user_id)
@@ -41,7 +44,7 @@ def get_user(user_id: int) -> User | None:
 
 def set_lang(user_id: int, lang: str) -> None:
     with SessionLocal() as s:
-        s.get(User, user_id).lang = lang if lang in ("ru", "kk") else "ru"
+        s.get(User, user_id).lang = lang if lang in LANGS else "ru"
         s.commit()
 
 
@@ -441,7 +444,8 @@ async def answer_voice(user_id: int, question_id: int, data: bytes, mime: str) -
     if not data:
         raise UserError("Голосовое пустое — запишите ещё раз.")
     try:
-        transcript = await ai.transcribe_audio(data, mime or "audio/ogg")
+        user = get_user(user_id)
+        transcript = await ai.transcribe_audio(data, mime or "audio/ogg", user.lang if user else "ru")
     except ai.AIError as e:
         raise UserError(str(e))
     if not transcript:

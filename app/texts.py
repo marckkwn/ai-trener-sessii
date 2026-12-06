@@ -1,10 +1,10 @@
-"""Тексты интерфейса бота на русском и казахском.
+"""Тексты интерфейса бота на русском, казахском и английском.
 Казахские формулировки стоит вычитать носителю языка из команды."""
 
 TEXTS = {
     "choose_lang": {
-        "ru": "Выберите язык / Тілді таңдаңыз:",
-        "kk": "Выберите язык / Тілді таңдаңыз:",
+        "ru": "Выберите язык / Тілді таңдаңыз / Choose a language:",
+        "kk": "Выберите язык / Тілді таңдаңыз / Choose a language:",
     },
     "welcome": {
         "ru": ("<b>ИИ-тренер к сессии</b>\n\n"
@@ -216,6 +216,149 @@ TEXTS = {
     "unknown": {"ru": "Отправьте файл с лекцией или выберите команду. /start — помощь.",
                 "kk": "Дәріс файлын жіберіңіз немесе команданы таңдаңыз. /start — көмек."},
 }
+
+
+# ---------- English ----------
+EN = {
+    "choose_lang": "Выберите язык / Тілді таңдаңыз / Choose a language:",
+    "welcome": ("<b>AI Exam Coach</b>\n\n"
+                "I'll help you prepare for your exam using your own course materials:\n"
+                "1. /new — add a subject and the exam date\n"
+                "2. Send your lectures and syllabus (PDF, DOCX, PPTX or photos)\n"
+                "3. I'll pick out the topics and build a day-by-day plan\n"
+                "4. Every day — today's topics and a quiz that explains your mistakes\n\n"
+                "If the exam is oral, the AI asks open questions: answer in text or with a voice message.\n\n"
+                "Commands: /today — today's topics, /test — quiz, /more — one more quiz, /format — exam format, "
+                "/plan — plan, /progress — progress, "
+                "/review — review weak topics, /final — final quiz, /subjects — subjects, "
+                "/edit — rename a subject, change its date or delete it, "
+                "/web — open the web app, /lang — language\n\n"
+                "<b>Quizizz quizzes:</b> /quiz — the AI writes questions on the topics you pick, "
+                "/import — add your own questions, /quizzes — latest quiz"),
+    "ask_title": "What is the subject called?",
+    "ask_date": "When is the exam? Write the date as DD.MM.YYYY, for example 25.12.2026",
+    "bad_date": "I couldn't read that date. Write it as DD.MM.YYYY, for example 25.12.2026",
+    "subject_created": ("Subject “{title}” added, exam on {date}.\n\nNow send your lectures and syllabus: "
+                        "PDF, DOCX, PPTX files or photos of your notes. You can send several files one by one."),
+    "no_subject": "Add a subject first with /new",
+    "processing": "📖 “{file}”: reading the material and picking out topics… This takes up to a minute.",
+    "processing_step": "📖 “{file}”: {step}…",
+    "queued": "⏳ “{file}”: in the queue, I'll process it after the previous files.",
+    "too_big": ("“{file}” is larger than 20 MB — Telegram doesn't let bots download such files. "
+                "Split the file or upload it through the web app (/web)."),
+    "download_failed": "“{file}”: Telegram didn't deliver the file in time. Send it again.",
+    "quiz_failed": "Couldn't build the quiz. Try again in a minute.",
+    "upload_failed": "“{file}”: couldn't process the file. Send it again a bit later.",
+    "topics_found": "Topics found in “{file}”: {n}",
+    "btn_plan": "Build a plan",
+    "btn_test": "Today's quiz",
+    "btn_review": "Review weak topics",
+    "btn_web": "Open the web app",
+    "more_files": "You can send more files or build the plan.",
+    "plan_title": "<b>Study plan: {title}</b>\nExam on {date}, days left: {days}",
+    "plan_final": "final practice quiz",
+    "plan_review": "review",
+    "plan_more": "…and {n} more days. The full plan is in the web app (/web).",
+    "no_plan": "There's no plan yet. Upload your materials and tap “Build a plan”.",
+    "today_title": "<b>Today's topics — {title}</b>",
+    "today_none": "Nothing is planned for today.",
+    "today_final": "Today is the final practice quiz on the whole course. Tap /test",
+    "generating": "Writing questions from your lectures…",
+    "question": "<b>Question {i} of {n}</b>\n\n{text}",
+    "right": "✅ Correct!",
+    "wrong": "❌ Wrong. The correct answer: {answer}",
+    "source": "Source: {src}",
+    "result": "<b>Result: {c} of {t}</b>",
+    "weak_list": "Weak topics — scheduled for review tomorrow:",
+    "all_good": "No weak topics, great work!",
+    "progress_title": "<b>Readiness for “{title}”: {r}%</b>",
+    "legend": "🟢 learned  🟡 almost  🔴 weak  ⚪ not checked yet",
+    "web_link": "Sign-in link for the web app (valid for 15 minutes):\n{url}",
+    "subjects_title": "Your subjects (tap one to select it):",
+    "subjects_none": "No subjects yet. Add one with /new",
+    "subject_selected": "Current subject: {title}",
+    "reminder": "📚 <b>{title}</b>: today's topics",
+    "error": "⚠️ {msg}",
+    "vic_pick": "<b>Quizizz quiz — {title}</b>\nTick the topics the AI should write questions on, then tap “Next”.",
+    "vic_no_topics": "This subject has no topics yet. Send your lectures as files first.",
+    "vic_all": "Select all",
+    "vic_none": "Clear",
+    "vic_next": "Next ➡",
+    "vic_pick_one": "Pick at least one topic",
+    "vic_count": "Topics selected: {n}. How many questions should I write?",
+    "vic_generating": "The AI is writing {n} questions on the selected topics…",
+    "vic_list": "<b>{title}</b>\nQuestions: {total}, in the quiz: {inc}. ✅ — goes to Quizizz, ⬜ — doesn't.",
+    "vic_buttons": "Tap a question to include or exclude it:",
+    "vic_on": "Include all",
+    "vic_off": "Exclude all",
+    "vic_add": "➕ Add your own questions",
+    "vic_more": "🤖 More questions from the AI",
+    "vic_export": "📥 File for Quizizz",
+    "vic_too_many": "The buttons show the first {n} questions.",
+    "vic_none_yet": "No quizzes yet. Create one with /quiz or /import",
+    "imp_prompt": ("Send ready-made questions with answers — as text, a file (TXT, DOCX, PDF, XLSX, CSV) "
+                   "or photos (several pages in one album is fine). "
+                   "The AI understands any clear format, for example:\n\n"
+                   "<code>1. What is inflation?\nA) A rise in the general price level *\nB) Falling prices\nC) Rising wages\n\n"
+                   "2. Who raises the base rate?\nA) The government\nB) The national bank\nAnswer: B</code>\n\n"
+                   "Mark the correct option with an asterisk *, a plus + or an “Answer: …” line. "
+                   "The questions will be added to the quiz “{title}”. /cancel — cancel."),
+    "imp_questions": "questions",
+    "imp_reading": "Reading the questions…",
+    "imp_done": "Questions added: {n}",
+    "cancelled": "Cancelled.",
+    "export_caption": ("Quiz “{title}”, questions: {n}.\n\n<b>How to upload it to Quizizz (Wayground):</b>\n"
+                       "1. Sign in at wayground.com (formerly quizizz.com) as a teacher.\n"
+                       "2. “Create” → “Assessment”.\n"
+                       "3. “Import” → “Spreadsheet” → upload this file.\n"
+                       "4. Check the questions, tap “Continue”, then “Publish”.\n\n"
+                       "The correct answer is in the Correct Answer column (option number), 30 s per question."),
+    "date_past": "The exam date must be in the future.",
+    "ask_format": ("What is the exam format?\n\n<b>Test</b> — multiple-choice questions.\n"
+                   "<b>Oral exam</b> — open questions: answer in your own words in text or with a voice message, "
+                   "and the AI checks your answer against the lecture and grades it."),
+    "fmt_test": "📝 Test",
+    "fmt_oral": "🎤 Oral exam",
+    "format_is": "Exam format: {fmt}. Change it — /format",
+    "format_current": "“{title}”: currently {fmt}. Choose the format:",
+    "kind_daily": "Today's quiz",
+    "kind_extra": "One more quiz (new questions)",
+    "kind_review": "Weak topics review",
+    "kind_final": "Final quiz",
+    "count_test": "<b>{kind}</b>\nHow many questions? (usually {d})",
+    "count_oral": ("<b>{kind}</b> — oral exam\nHow many questions? (usually {d})\n"
+                   "Answer each one in text or with a voice message."),
+    "open_hint": "✍️ Type your answer or 🎤 send a voice message.",
+    "open_checking": "Checking your answer against the lecture…",
+    "open_checking_voice": "Transcribing your voice message and checking the answer…",
+    "open_transcript": "🗣 <i>Your answer:</i> {text}",
+    "open_score": "Score: {p}%",
+    "open_reference": "<b>Model answer:</b> {text}",
+    "voice_too_long": "The voice message is longer than 5 minutes — please answer more briefly.",
+    "voice_failed": "Couldn't process the answer. Send it again.",
+    "result_open": "Each answer gets 0 to 1 point based on the AI's grade. Total: {p}%",
+    "btn_format": "⚙️ Exam format: test / oral",
+    "btn_more": "🔁 One more quiz",
+    "subject_card": "<b>{title}</b>\nExam: {date} (days left: {days})\nFormat: {fmt}\nTopics: {topics}, materials: {materials}",
+    "btn_rename": "✏️ Rename",
+    "btn_edit_date": "📅 Exam date",
+    "btn_delete": "🗑 Delete",
+    "btn_new_subject": "➕ New subject",
+    "btn_back_subjects": "⬅️ All subjects",
+    "btn_yes_delete": "Yes, delete",
+    "btn_no": "Cancel",
+    "ask_new_title": "Write a new name for “{title}”. Cancel — /cancel",
+    "ask_new_date": "The exam is currently on {date}. Write the new date as DD.MM.YYYY. Cancel — /cancel",
+    "renamed": "✅ Subject renamed: “{title}”",
+    "date_changed": "✅ Exam date for “{title}”: {date}. The study plan has been updated.",
+    "confirm_delete": ("Delete the subject “{title}”? Its lectures, topics, plan and quiz results will be deleted too. "
+                       "This can't be undone."),
+    "deleted": "🗑 Subject “{title}” deleted.",
+    "subjects_manage": "Tap a subject to open it: select, rename, change the date or delete it.",
+    "unknown": "Send a lecture file or pick a command. /start — help.",
+}
+for _key, _text in EN.items():
+    TEXTS[_key]["en"] = _text
 
 
 def t(key: str, lang: str, **kwargs) -> str:
