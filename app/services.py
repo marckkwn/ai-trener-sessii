@@ -543,6 +543,48 @@ def subject_overview(user_id: int, subject_id: int) -> dict:
     }
 
 
+# ---------- Игровой прогресс: серия дней, очки, уровни ----------
+
+POINTS_PER_CORRECT = 10   # за каждый верный ответ (открытый ответ — пропорционально оценке ИИ)
+POINTS_PER_QUIZ = 20      # за каждый законченный тест
+POINTS_PER_PLAN_DAY = 15  # за каждый выполненный день плана
+
+
+def _level(points: int) -> dict:
+    """Уровень n требует 100 + 50·(n−1) очков: 1-й — 100, 2-й — 150, 3-й — 200…"""
+    level, need, left = 1, 100, points
+    while left >= need:
+        left -= need
+        level += 1
+        need = 100 + 50 * (level - 1)
+    return {"level": level, "level_points": left, "level_size": need}
+
+
+def _streak(days: set[date], today: date) -> int:
+    """Сколько дней подряд (до сегодня или вчера) пройден хотя бы один тест."""
+    streak, d = 0, today if today in days else today - timedelta(days=1)
+    while d in days:
+        streak, d = streak + 1, d - timedelta(days=1)
+    return streak
+
+
+def game_stats(user_id: int) -> dict:
+    today = date.today()
+    with SessionLocal() as s:
+        subj_ids = list(s.scalars(select(Subject.id).where(Subject.user_id == user_id)))
+        if not subj_ids:
+            return {"points": 0, "streak": 0, "today_done": False, **_level(0)}
+        quizzes = list(s.scalars(select(Quiz).where(Quiz.subject_id.in_(subj_ids), Quiz.finished_at.is_not(None))))
+        questions = list(s.scalars(select(Question).where(
+            Question.quiz_id.in_([q.id for q in quizzes]),
+            or_(Question.user_answer.is_not(None), Question.score.is_not(None))))) if quizzes else []
+        plan_done = len(s.scalars(select(PlanDay.id).where(PlanDay.subject_id.in_(subj_ids), PlanDay.done)).all())
+    points = round(POINTS_PER_CORRECT * sum(q.mark for q in questions)
+                   + POINTS_PER_QUIZ * len(quizzes) + POINTS_PER_PLAN_DAY * plan_done)
+    days = {q.finished_at.date() for q in quizzes}
+    return {"points": points, "streak": _streak(days, today), "today_done": today in days, **_level(points)}
+
+
 def user_profile(user_id: int) -> dict:
     """Профиль: данные пользователя и прогресс по всем предметам для страницы «Профиль»."""
     today = date.today()
@@ -567,11 +609,8 @@ def user_profile(user_id: int) -> dict:
     correct = _num(sum(sum(v) for v in per_quiz.values()))
     answered = len(questions)
 
-    # Серия: сколько дней подряд (до сегодня или вчера) пользователь проходил тесты
     days_with_tests = {q.finished_at.date() for q in quizzes}
-    streak, d = 0, today if today in days_with_tests else today - timedelta(days=1)
-    while d in days_with_tests:
-        streak, d = streak + 1, d - timedelta(days=1)
+    streak = _streak(days_with_tests, today)
 
     status_counts = {"good": 0, "ok": 0, "weak": 0, "new": 0}
     for t in topics:
@@ -608,6 +647,7 @@ def user_profile(user_id: int) -> dict:
             "streak": streak, "active_days": len(days_with_tests),
             "plan_done": sum(p.done for p in plan_days), "plan_total": len(plan_days),
         },
+        "game": game_stats(user_id),
         "topic_status": status_counts,
         "subjects": subj_list,
         "activity": [{"day": (today - timedelta(days=i)).isoformat(),

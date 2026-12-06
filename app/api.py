@@ -332,7 +332,18 @@ async def answer_voice(question_id: int, file: UploadFile = File(...), uid: int 
 
 @app.post("/api/quizzes/{quiz_id}/finish")
 def finish(quiz_id: int, uid: int = Depends(current_user_id)):
-    return svc.finish_quiz(uid, quiz_id)
+    before = svc.game_stats(uid)
+    res = svc.finish_quiz(uid, quiz_id)
+    after = svc.game_stats(uid)
+    res["game"] = after
+    res["earned"] = max(0, after["points"] - before["points"])
+    res["level_up"] = after["level"] > before["level"]
+    return res
+
+
+@app.get("/api/game")
+def game(uid: int = Depends(current_user_id)):
+    return svc.game_stats(uid)
 
 
 # ---------- Статика ----------
