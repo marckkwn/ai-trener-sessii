@@ -606,7 +606,16 @@ async function answer(i) {
 }
 
 async function finishQuiz() {
-  const r = await api(`/api/quizzes/${state.quiz.id}/finish`, { method: "POST" });
+  const btn = $("#q-next");
+  if (btn) btn.disabled = true;  // защита от двойного нажатия «Завершить»
+  let r;
+  try {
+    r = await api(`/api/quizzes/${state.quiz.id}/finish`, { method: "POST" });
+  } catch (e) {
+    toast(e.message);
+    if (btn) btn.disabled = false;
+    return;
+  }
   const weak = r.topics.filter((t) => t.weak);
   $("#q-progress").textContent = "Результат";
   const g = r.game;
