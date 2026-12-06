@@ -212,15 +212,18 @@ async def _ask_groq(system: str, parts: list[dict], model_cls: type[BaseModel]) 
     return r.json()["choices"][0]["message"]["content"]
 
 
-async def _groq_transcribe(data: bytes, mime: str, lang: str) -> str:
+async def _groq_transcribe(data: bytes, mime: str, lang: str, question: str = "") -> str:
     import httpx
     ext = {"audio/ogg": "ogg", "audio/mpeg": "mp3", "audio/mp4": "m4a", "audio/wav": "wav",
            "audio/webm": "webm"}.get(mime.split(";")[0], "ogg")
+    form = {"model": GROQ_STT_MODEL, "language": lang if lang in LANG_NAMES else "ru"}
+    if question:
+        form["prompt"] = question[:300]  # Whisper подстраивает написание терминов под подсказку
     try:
         async with httpx.AsyncClient(timeout=120) as c:
             r = await c.post(f"{GROQ_URL}/audio/transcriptions",
                              headers={"Authorization": f"Bearer {GROQ_API_KEY}"},
-                             data={"model": GROQ_STT_MODEL, "language": lang if lang in LANG_NAMES else "ru"},
+                             data=form,
                              files={"file": (f"voice.{ext}", data, mime)})
     except httpx.HTTPError:
         raise AIError("Нет связи с запасным сервисом распознавания речи.")
@@ -640,26 +643,30 @@ TRANSCRIBE_HINT = {
 }
 
 
-async def transcribe_audio(data: bytes, mime: str, lang: str = "ru") -> str:
+async def transcribe_audio(data: bytes, mime: str, lang: str = "ru", question: str = "") -> str:
     """Голосовое сообщение → текст. Claude не принимает аудио, поэтому расшифровывает Gemini
-    (нужен GEMINI_API_KEY, даже если основной провайдер — Claude)."""
+    (нужен GEMINI_API_KEY, даже если основной провайдер — Claude).
+    question — текст вопроса: по нему ИИ узнаёт термины, которые студент произносит в ответе."""
     if AI_PROVIDER == "mock":
         raise AIError("В тестовом режиме без ИИ голосовые не распознаются — напишите ответ текстом.")
     if not GEMINI_API_KEY and not GROQ_API_KEY:
         raise AIError("Для голосовых ответов нужен GEMINI_API_KEY в файле .env. Пока напишите ответ текстом.")
     if len(data) > 15 * 1024 * 1024:
         raise AIError("Голосовое слишком длинное. Уложитесь в 5 минут.")
+    question = (question or "").strip()[:600]
     if not GEMINI_API_KEY:
-        return await _groq_transcribe(data, mime, lang)
+        return await _groq_transcribe(data, mime, lang, question)
+    ctx = (f"Студент отвечает на вопрос: «{question}». Термины и имена из вопроса, если студент их произносит, "
+           f"записывай так же, как в вопросе. Но записывай то, что он сказал, а не правильный ответ. ") if question else ""
     parts = [{"type": "audio", "data": data, "mime": mime},
-             {"type": "text", "text": f"{TRANSCRIBE_HINT.get(lang, '')} Расшифруй это голосовое сообщение.".strip()}]
+             {"type": "text", "text": f"{TRANSCRIBE_HINT.get(lang, '')} {ctx}Расшифруй это голосовое сообщение.".strip()}]
     try:
         raw = await _ask_gemini(TRANSCRIBE_SYSTEM, parts, _Transcript, "low")
     except AILimitError:
         if not GROQ_API_KEY:
             raise
         log.warning("Лимит Gemini исчерпан — голосовое расшифровывает Groq Whisper")
-        return await _groq_transcribe(data, mime, lang)
+        return await _groq_transcribe(data, mime, lang, question)
     try:
         return _Transcript.model_validate(json.loads(raw)).text.strip()
     except (json.JSONDecodeError, ValidationError):

@@ -317,7 +317,7 @@ class OpenAnswerIn(BaseModel):
 @app.post("/api/questions/{question_id}/open")
 async def answer_open(question_id: int, body: OpenAnswerIn, uid: int = Depends(current_user_id)):
     """Открытый вопрос (устный зачёт): ответ текстом."""
-    return _open_result(await svc.answer_open(uid, question_id, body.text))
+    return _open_result(await svc.answer_open(uid, question_id, body.text, replace=True))
 
 
 @app.post("/api/questions/{question_id}/voice")

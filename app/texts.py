@@ -184,6 +184,11 @@ TEXTS = {
     "open_saving": {"ru": "Сохраняю ответ…", "kk": "Жауапты сақтап жатырмын…"},
     "open_saved": {"ru": "✅ Ответ принят. Оценки и эталонные ответы — в конце теста.",
                    "kk": "✅ Жауап қабылданды. Бағалар мен үлгі жауаптар — тест соңында."},
+    "open_voice_check": {"ru": "✅ Ответ сохранён. Проверьте расшифровку: если голос распознан неверно, "
+                               "отправьте голосовое или текст ещё раз — засчитается последний вариант.",
+                         "kk": "✅ Жауап сақталды. Мәтінді тексеріңіз: дауыс қате танылса, дауыстық хабарламаны немесе "
+                               "мәтінді қайта жіберіңіз — соңғы нұсқасы есептеледі."},
+    "btn_next": {"ru": "Дальше ➡️", "kk": "Әрі қарай ➡️"},
     "grading": {"ru": "ИИ проверяет все ваши ответы…", "kk": "ЖИ барлық жауаптарыңызды тексеріп жатыр…"},
     "btn_finish_retry": {"ru": "🔁 Проверить ещё раз", "kk": "🔁 Қайта тексеру"},
     "open_review_title": {"ru": "<b>Разбор ответов</b>", "kk": "<b>Жауаптарды талдау</b>"},
@@ -340,6 +345,9 @@ EN = {
     "open_transcript": "🗣 <i>Your answer:</i> {text}",
     "open_saving": "Saving your answer…",
     "open_saved": "✅ Answer saved. Scores and model answers come at the end of the quiz.",
+    "open_voice_check": "✅ Answer saved. Check the transcript: if your voice was misheard, "
+                        "send a voice message or text again — the last version counts.",
+    "btn_next": "Next ➡️",
     "grading": "The AI is checking all your answers…",
     "btn_finish_retry": "🔁 Check again",
     "open_review_title": "<b>Answer review</b>",

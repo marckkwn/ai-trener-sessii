@@ -722,10 +722,13 @@ async def next_or_finish(msg: Message, user, quiz_id: int, state: FSMContext):
 async def on_open_answer(msg: Message, state: FSMContext, bot: Bot):
     """Ответ на открытый вопрос: текст или голосовое → ИИ оценивает по лекции."""
     user = _user(msg)
-    qid = (await state.get_data()).get("open_qid")
+    data = await state.get_data()
+    qid = data.get("open_qid")
     if not qid:
         await state.clear()
         return
+    # После голосового студент проверяет расшифровку: новое голосовое или текст заменяют ответ
+    checking = data.get("voice_check") == qid
     status = await msg.answer(t("open_checking_voice" if (msg.voice or msg.audio) else "open_saving", user.lang))
     await bot.send_chat_action(msg.chat.id, ChatAction.TYPING)
     transcript = None
@@ -737,7 +740,7 @@ async def on_open_answer(msg: Message, state: FSMContext, bot: Bot):
             buf = await bot.download(media.file_id, timeout=120)
             q, transcript = await svc.answer_voice(user.id, qid, buf.read(), media.mime_type or "audio/ogg")
         else:
-            q = await svc.answer_open(user.id, qid, msg.text)
+            q = await svc.answer_open(user.id, qid, msg.text, replace=checking)
     except svc.UserError as e:
         await status.edit_text(t("error", user.lang, msg=esc(str(e))))
         return  # ждём ответ ещё раз
@@ -751,12 +754,33 @@ async def on_open_answer(msg: Message, state: FSMContext, bot: Bot):
     if not getattr(q, "just_answered", True):
         await status.delete()  # ответ на этот вопрос уже принят (повторная отправка)
         return
-    parts = []
     if transcript:
-        parts.append(t("open_transcript", user.lang, text=esc(transcript[:1500])))
-    parts.append(t("open_saved", user.lang))
-    await status.edit_text("\n\n".join(parts))
+        # Голос мог распознаться неверно: показываем расшифровку и ждём «Дальше» или исправленный ответ
+        await state.update_data(voice_check=qid)
+        text = t("open_transcript", user.lang, text=esc(transcript[:1500])) + "\n\n" + t("open_voice_check", user.lang)
+        await status.edit_text(text, reply_markup=kb([(t("btn_next", user.lang), f"qnext:{qid}:{q.quiz_id}")]))
+        return
+    await state.update_data(voice_check=None)
+    await status.edit_text(t("open_saved", user.lang))
     await next_or_finish(msg, user, q.quiz_id, state)
+
+
+@router.callback_query(F.data.startswith("qnext:"))
+async def cb_open_next(cb: CallbackQuery, state: FSMContext):
+    """«Дальше» после проверки расшифровки голосового ответа."""
+    user = _user(cb)
+    _, qid, quiz_id = cb.data.split(":")
+    qid, quiz_id = int(qid), int(quiz_id)
+    data = await state.get_data()
+    await cb.answer()
+    if data.get("open_qid") != qid or data.get("voice_check") != qid:
+        return  # повторное нажатие или старая кнопка: следующий вопрос уже отправлен
+    await state.update_data(voice_check=None)
+    try:
+        await cb.message.edit_reply_markup(reply_markup=None)
+    except Exception:
+        pass
+    await next_or_finish(cb.message, user, quiz_id, state)
 
 
 @router.callback_query(F.data.startswith("ans:"))
