@@ -331,13 +331,19 @@ async def answer_voice(question_id: int, file: UploadFile = File(...), uid: int 
 
 
 @app.post("/api/quizzes/{quiz_id}/finish")
-def finish(quiz_id: int, uid: int = Depends(current_user_id)):
+async def finish(quiz_id: int, uid: int = Depends(current_user_id)):
+    await svc.grade_pending(uid, quiz_id)  # устные ответы — одной проверкой ИИ на весь тест
     before = svc.game_stats(uid)
     res = svc.finish_quiz(uid, quiz_id)
     after = svc.game_stats(uid)
     res["game"] = after
     res["earned"] = max(0, after["points"] - before["points"])
     res["level_up"] = after["level"] > before["level"]
+    if res["open"]:  # разбор устных ответов: оценка, отзыв ИИ, эталон
+        quiz = svc.get_quiz(uid, quiz_id)
+        res["answers"] = [{"text": q.text, "user_text": q.user_text, "score": q.score, "feedback": q.feedback,
+                           "reference": q.explanation, "source": svc.chunk_source(q.source_chunk_id)}
+                          for q in quiz.questions if q.kind == "open"]
     return res
 
 

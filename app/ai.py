@@ -16,13 +16,23 @@ from typing import Any
 
 from pydantic import BaseModel, Field, ValidationError
 
-from .config import AI_PROVIDER, ANTHROPIC_API_KEY, CLAUDE_MODEL, GEMINI_API_KEY, GEMINI_MODEL
+import logging
+import time
+
+from .config import (AI_PROVIDER, ANTHROPIC_API_KEY, CLAUDE_MODEL, GEMINI_API_KEY, GEMINI_FALLBACK_MODELS,
+                     GEMINI_MODEL, GROQ_API_KEY, GROQ_MODEL, GROQ_STT_MODEL)
+
+log = logging.getLogger(__name__)
 
 LANG_NAMES = {"ru": "русском", "kk": "казахском", "en": "английском"}
 
 
 class AIError(Exception):
     """Ошибка, текст которой можно показать пользователю."""
+
+
+class AILimitError(AIError):
+    """Лимит запросов исчерпан (или сервис перегружен) — можно попробовать запасной вариант."""
 
 
 def provider_name() -> str:
@@ -107,54 +117,133 @@ async def _ask_claude(system: str, parts: list[dict], model_cls: type[BaseModel]
 _gemini = None
 
 
+LIMIT_MSG = "Исчерпан бесплатный лимит ИИ. Подождите минуту (или до завтра) и попробуйте снова."
+_COOLDOWN = 60          # столько секунд не трогаем модель, у которой кончился лимит
+_cooling: dict[str, float] = {}   # модель → время, до которого её пропускаем
+
+
+def _gemini_models(parts: list[dict]) -> list[str]:
+    """Основная модель и запасные. Gemma не принимает аудио и PDF — для них её пропускаем."""
+    media = any(p["type"] != "text" and p.get("mime", "").split("/")[0] in ("audio", "application") for p in parts)
+    chain = [GEMINI_MODEL] + [m for m in GEMINI_FALLBACK_MODELS if m != GEMINI_MODEL]
+    return [m for m in chain if not (media and m.startswith("gemma"))]
+
+
 async def _ask_gemini(system: str, parts: list[dict], model_cls: type[BaseModel], effort: str) -> str:
+    """Запрос к Gemini. Если у модели исчерпан лимит, она перегружена или недоступна — пробуем следующую."""
     from google import genai
     from google.genai import errors, types
     global _gemini
     if not GEMINI_API_KEY:
         raise AIError("Не задан GEMINI_API_KEY в файле .env — ИИ-функции недоступны.")
     if _gemini is None:
-        # Таймаут 120 с и не больше 2 попыток, чтобы бот не «висел» минутами.
+        # Таймаут 120 с и не больше 2 попыток. Ошибку лимита (429) не повторяем:
+        # повтор ничего не даст и только сожжёт квоту — сразу переходим к запасной модели.
         _gemini = genai.Client(api_key=GEMINI_API_KEY, http_options=types.HttpOptions(
-            timeout=120_000, retry_options=types.HttpRetryOptions(attempts=2)))
+            timeout=120_000, retry_options=types.HttpRetryOptions(attempts=2, http_status_codes=[408, 500, 502, 504])))
     contents = [types.Part.from_text(text=p["text"]) if p["type"] == "text"
                 else types.Part.from_bytes(data=p["data"], mime_type=p["mime"]) for p in parts]
+    now = time.monotonic()
+    chain = _gemini_models(parts)
+    ready = [m for m in chain if _cooling.get(m, 0) <= now] or chain[:1]
+    for model in ready:
+        try:
+            response = await _gemini.aio.models.generate_content(
+                model=model,
+                contents=contents,
+                config=types.GenerateContentConfig(
+                    system_instruction=system,
+                    response_mime_type="application/json",
+                    response_json_schema=model_cls.model_json_schema(),
+                ),
+            )
+        except errors.ClientError as e:
+            if e.code in (429, 404):  # лимит исчерпан / модель недоступна этому ключу
+                _cooling[model] = time.monotonic() + (_COOLDOWN if e.code == 429 else 24 * 3600)
+                log.warning("Gemini %s: %s, пробую следующую модель", model, e.code)
+                continue
+            if e.code in (400, 401, 403) and "key" in str(e).lower():
+                raise AIError("Неверный GEMINI_API_KEY. Проверьте ключ в файле .env.")
+            raise AIError(f"Ошибка ИИ-сервиса Gemini ({e.code}). Попробуйте позже.")
+        except errors.ServerError as e:
+            if e.code == 503:  # модель перегружена — следующая
+                _cooling[model] = time.monotonic() + 20
+                log.warning("Gemini %s перегружена, пробую следующую модель", model)
+                continue
+            if e.code == 504:
+                raise AIError("Gemini не успел ответить. Попробуйте ещё раз или укажите более лёгкую модель в GEMINI_MODEL.")
+            raise AIError("Сервис Gemini временно недоступен. Попробуйте позже.")
+        except errors.APIError as e:
+            raise AIError(f"Ошибка ИИ-сервиса Gemini: {e}")
+        except OSError:
+            raise AIError("Нет связи с ИИ-сервисом. Проверьте интернет.")
+        if not response.text:
+            raise AIError("ИИ вернул пустой ответ (возможно, сработал фильтр безопасности). Попробуйте ещё раз.")
+        return response.text
+    raise AILimitError(LIMIT_MSG)
+
+
+# ---------- Groq (запасной провайдер) ----------
+
+GROQ_URL = "https://api.groq.com/openai/v1"
+
+
+async def _ask_groq(system: str, parts: list[dict], model_cls: type[BaseModel]) -> str:
+    """Только текст. Groq не поддерживает нашу JSON-схему напрямую — передаём её в инструкции."""
+    import httpx
+    schema = json.dumps(model_cls.model_json_schema(), ensure_ascii=False)
+    body = {
+        "model": GROQ_MODEL,
+        "messages": [{"role": "system", "content": f"{system}\n\nОтветь ТОЛЬКО JSON-объектом по этой JSON-схеме:\n{schema}"},
+                     {"role": "user", "content": "\n\n".join(p["text"] for p in parts)}],
+        "response_format": {"type": "json_object"},
+        "temperature": 0.4,
+    }
     try:
-        response = await _gemini.aio.models.generate_content(
-            model=GEMINI_MODEL,
-            contents=contents,
-            config=types.GenerateContentConfig(
-                system_instruction=system,
-                response_mime_type="application/json",
-                response_json_schema=model_cls.model_json_schema(),
-            ),
-        )
-    except errors.ClientError as e:
-        if e.code == 429:
-            raise AIError("Исчерпан бесплатный лимит Gemini. Подождите минуту (или до завтра) и попробуйте снова.")
-        if e.code in (400, 401, 403) and "key" in str(e).lower():
-            raise AIError("Неверный GEMINI_API_KEY. Проверьте ключ в файле .env.")
-        if e.code == 404:
-            raise AIError(f"Модель {GEMINI_MODEL} недоступна для вашего ключа. "
-                          "Укажите другую в GEMINI_MODEL в файле .env (например, gemini-3.5-flash-lite).")
-        raise AIError(f"Ошибка ИИ-сервиса Gemini ({e.code}). Попробуйте позже.")
-    except errors.ServerError as e:
-        if e.code == 504:
-            raise AIError("Gemini не успел ответить. Попробуйте ещё раз или укажите более лёгкую модель в GEMINI_MODEL.")
-        raise AIError("Сервис Gemini временно недоступен. Попробуйте позже.")
-    except errors.APIError as e:
-        raise AIError(f"Ошибка ИИ-сервиса Gemini: {e}")
-    except OSError:
-        raise AIError("Нет связи с ИИ-сервисом. Проверьте интернет.")
-    if not response.text:
-        raise AIError("ИИ вернул пустой ответ (возможно, сработал фильтр безопасности). Попробуйте ещё раз.")
-    return response.text
+        async with httpx.AsyncClient(timeout=120) as c:
+            r = await c.post(f"{GROQ_URL}/chat/completions", json=body,
+                             headers={"Authorization": f"Bearer {GROQ_API_KEY}"})
+    except httpx.HTTPError:
+        raise AIError("Нет связи с запасным ИИ-сервисом. Попробуйте позже.")
+    if r.status_code == 429:
+        raise AILimitError(LIMIT_MSG)
+    if r.status_code >= 400:
+        raise AIError(f"Ошибка запасного ИИ-сервиса ({r.status_code}). Попробуйте позже.")
+    return r.json()["choices"][0]["message"]["content"]
+
+
+async def _groq_transcribe(data: bytes, mime: str, lang: str) -> str:
+    import httpx
+    ext = {"audio/ogg": "ogg", "audio/mpeg": "mp3", "audio/mp4": "m4a", "audio/wav": "wav",
+           "audio/webm": "webm"}.get(mime.split(";")[0], "ogg")
+    try:
+        async with httpx.AsyncClient(timeout=120) as c:
+            r = await c.post(f"{GROQ_URL}/audio/transcriptions",
+                             headers={"Authorization": f"Bearer {GROQ_API_KEY}"},
+                             data={"model": GROQ_STT_MODEL, "language": lang if lang in LANG_NAMES else "ru"},
+                             files={"file": (f"voice.{ext}", data, mime)})
+    except httpx.HTTPError:
+        raise AIError("Нет связи с запасным сервисом распознавания речи.")
+    if r.status_code == 429:
+        raise AILimitError(LIMIT_MSG)
+    if r.status_code >= 400:
+        raise AIError(f"Не удалось распознать голосовое ({r.status_code}). Напишите ответ текстом.")
+    return (r.json().get("text") or "").strip()
 
 
 async def _ask_json(system: str, parts: list[dict], model_cls: type[BaseModel], effort: str = "medium") -> Any:
-    """Один запрос к выбранной модели с ответом строго в виде JSON по схеме model_cls."""
-    ask = _ask_gemini if AI_PROVIDER == "gemini" else _ask_claude
-    raw = await ask(system, parts, model_cls, effort)
+    """Один запрос к выбранной модели с ответом строго в виде JSON по схеме model_cls.
+    У Gemini кончился лимит на всех моделях — текстовый запрос уходит в Groq (если задан GROQ_API_KEY)."""
+    if AI_PROVIDER == "gemini":
+        try:
+            raw = await _ask_gemini(system, parts, model_cls, effort)
+        except AILimitError:
+            if not (GROQ_API_KEY and all(p["type"] == "text" for p in parts)):
+                raise
+            log.warning("Лимит Gemini исчерпан на всех моделях — запрос уходит в Groq")
+            raw = await _ask_groq(system, parts, model_cls)
+    else:
+        raw = await _ask_claude(system, parts, model_cls, effort)
     try:
         return model_cls.model_validate(json.loads(raw))
     except (json.JSONDecodeError, ValidationError):
@@ -491,17 +580,45 @@ def _mock_grade(reference: str, answer: str) -> _GradeOut:
     return _GradeOut(score=min(100, score), feedback="(тестовый режим) Оценка по совпадению ключевых слов с лекцией.")
 
 
-async def grade_open_answer(question: str, reference: str, lecture: str, answer: str, lang: str) -> _GradeOut:
-    if not answer.strip():
-        return _GradeOut(score=0, feedback="Ответ пустой.")
-    if AI_PROVIDER == "mock":
-        return _mock_grade(reference, answer)
-    prompt = (f"Вопрос: {question}\n\nЭталонный ответ: {reference}\n\nФрагмент лекции:\n{lecture[:6000]}\n\n"
-              f"Ответ студента:\n{answer[:6000]}\n\n"
-              f"Отзыв пиши на {LANG_NAMES.get(lang, 'русском')} языке.")
-    result = await _ask_json(GRADE_SYSTEM, _text(prompt), _GradeOut, "low")
-    result.score = min(100, max(0, result.score))
-    return result
+class _GradeItem(BaseModel):
+    n: int = Field(description="Номер ответа из запроса")
+    score: int = Field(description="Оценка ответа от 0 до 100: насколько полно и верно раскрыты ключевые пункты")
+    feedback: str = Field(description="2–4 предложения студенту: что сказано верно, что упущено или неверно")
+
+
+class _BatchGradeOut(BaseModel):
+    grades: list[_GradeItem]
+
+
+async def grade_open_answers(items: list[dict], lang: str) -> list[_GradeOut]:
+    """Все ответы устного теста — ОДНИМ запросом к ИИ (экономит бесплатный лимит).
+    items: [{question, reference, lecture, answer}]. Возвращает оценки в том же порядке."""
+    out: list[_GradeOut | None] = [None] * len(items)
+    todo = []
+    for i, it in enumerate(items):
+        if not (it["answer"] or "").strip():
+            out[i] = _GradeOut(score=0, feedback="Ответ пустой.")
+        elif AI_PROVIDER == "mock":
+            out[i] = _mock_grade(it["reference"], it["answer"])
+        else:
+            todo.append(i)
+    if todo:
+        lecture_budget = max(1500, 30000 // len(todo))  # общий объём запроса не раздуваем
+        blocks = "\n\n".join(
+            f"=== Ответ {i + 1} ===\nВопрос: {items[i]['question']}\n\nЭталонный ответ: {items[i]['reference']}\n\n"
+            f"Фрагмент лекции:\n{(items[i]['lecture'] or '')[:lecture_budget]}\n\n"
+            f"Ответ студента:\n{items[i]['answer'][:4000]}" for i in todo)
+        prompt = (f"Оцени каждый из {len(todo)} ответов отдельно, по своему вопросу. "
+                  f"В поле n укажи номер ответа.\n\n{blocks}\n\n"
+                  f"Отзывы пиши на {LANG_NAMES.get(lang, 'русском')} языке.")
+        result = await _ask_json(GRADE_SYSTEM, _text(prompt), _BatchGradeOut, "low")
+        by_n = {g.n: g for g in result.grades}
+        for i in todo:
+            g = by_n.get(i + 1)
+            if g is None:
+                raise AIError("ИИ проверил не все ответы. Нажмите «Завершить» ещё раз.")
+            out[i] = _GradeOut(score=min(100, max(0, g.score)), feedback=g.feedback)
+    return out
 
 
 TRANSCRIBE_SYSTEM = (
@@ -528,13 +645,21 @@ async def transcribe_audio(data: bytes, mime: str, lang: str = "ru") -> str:
     (нужен GEMINI_API_KEY, даже если основной провайдер — Claude)."""
     if AI_PROVIDER == "mock":
         raise AIError("В тестовом режиме без ИИ голосовые не распознаются — напишите ответ текстом.")
-    if not GEMINI_API_KEY:
+    if not GEMINI_API_KEY and not GROQ_API_KEY:
         raise AIError("Для голосовых ответов нужен GEMINI_API_KEY в файле .env. Пока напишите ответ текстом.")
     if len(data) > 15 * 1024 * 1024:
         raise AIError("Голосовое слишком длинное. Уложитесь в 5 минут.")
+    if not GEMINI_API_KEY:
+        return await _groq_transcribe(data, mime, lang)
     parts = [{"type": "audio", "data": data, "mime": mime},
              {"type": "text", "text": f"{TRANSCRIBE_HINT.get(lang, '')} Расшифруй это голосовое сообщение.".strip()}]
-    raw = await _ask_gemini(TRANSCRIBE_SYSTEM, parts, _Transcript, "low")
+    try:
+        raw = await _ask_gemini(TRANSCRIBE_SYSTEM, parts, _Transcript, "low")
+    except AILimitError:
+        if not GROQ_API_KEY:
+            raise
+        log.warning("Лимит Gemini исчерпан — голосовое расшифровывает Groq Whisper")
+        return await _groq_transcribe(data, mime, lang)
     try:
         return _Transcript.model_validate(json.loads(raw)).text.strip()
     except (json.JSONDecodeError, ValidationError):

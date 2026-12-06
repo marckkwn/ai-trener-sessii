@@ -1,5 +1,6 @@
 """Общая логика ИИ-тренера. Её вызывают и Telegram-бот, и веб-приложение,
 поэтому данные в обоих интерфейсах всегда одинаковые."""
+import random
 import secrets
 from datetime import date, datetime, timedelta
 
@@ -300,6 +301,8 @@ def _gather_chunks(topics: list[Topic], budget: int = 60000) -> dict[int, str]:
 
 
 QUIZ_KINDS = ("daily", "extra", "review", "final")
+# Служебный «тест»-хранилище: вопросы, сгенерированные с запасом. Никогда не завершается и не показывается.
+POOL_KIND = "pool"
 DEFAULT_N = {"daily": 10, "extra": 10, "review": 10, "final": 15}
 MIN_N, MAX_N = 3, 30
 
@@ -348,31 +351,60 @@ async def create_quiz(user_id: int, subject_id: int, kind: str = "daily", n: int
             chosen = [t for t in all_topics if t.mastery is None][:3] or all_topics[:3]
 
     oral = subj.exam_format == "oral"
-    chunks = _gather_chunks(chosen)
-    topics_arg = [{"id": t.id, "title": t.title} for t in chosen]
-    topic_chunks = {t.id: list(t.chunk_ids) for t in chosen}
-    try:
+    qkind = "open" if oral else "choice"
+    chosen_ids = {t.id for t in chosen}
+    # Сначала берём готовые вопросы из запаса предмета (сгенерированы раньше «на вырост»)
+    with SessionLocal() as s:
+        stock = list(s.scalars(select(Question).join(Quiz, Question.quiz_id == Quiz.id).where(
+            Quiz.subject_id == subject_id, Quiz.kind == POOL_KIND, Question.kind == qkind,
+            Question.topic_id.in_(chosen_ids)).order_by(Question.id)))
+    taken = stock[:n]
+    need = n - len(taken)
+
+    generated = []
+    if need > 0:
+        # Генерируем с запасом: лишние вопросы лягут в запас и пойдут в следующий тест без обращения к ИИ
+        ask_n = min(MAX_N, need + n)
+        avoid = avoid + [q.text for q in stock]
+        chunks = _gather_chunks(chosen)
+        topics_arg = [{"id": t.id, "title": t.title} for t in chosen]
+        topic_chunks = {t.id: list(t.chunk_ids) for t in chosen}
+        try:
+            if oral:
+                generated = await ai.generate_open_questions(topics_arg, chunks, ask_n, user.lang,
+                                                             topic_chunks=topic_chunks, avoid=avoid)
+            else:
+                generated = await ai.generate_questions(topics_arg, chunks, ask_n, user.lang,
+                                                        topic_chunks=topic_chunks, avoid=avoid)
+        except ai.AIError as e:
+            if not taken:
+                raise UserError(str(e))
+            generated = []  # ИИ недоступен, но в запасе что-то есть — тест будет короче
+
+    def new_question(q, quiz_id: int) -> Question:
         if oral:
-            generated = await ai.generate_open_questions(topics_arg, chunks, n, user.lang,
-                                                         topic_chunks=topic_chunks, avoid=avoid)
-        else:
-            generated = await ai.generate_questions(topics_arg, chunks, n, user.lang,
-                                                    topic_chunks=topic_chunks, avoid=avoid)
-    except ai.AIError as e:
-        raise UserError(str(e))
+            return Question(quiz_id=quiz_id, position=0, topic_id=q.topic_id, text=q.question, kind="open",
+                            options=[], correct=-1, explanation=q.reference_answer, source_chunk_id=q.source_chunk_id)
+        return Question(quiz_id=quiz_id, position=0, topic_id=q.topic_id, text=q.question, options=q.options,
+                        correct=q.correct_index, explanation=q.explanation, source_chunk_id=q.source_chunk_id)
 
     with SessionLocal() as s:
         quiz = Quiz(subject_id=subject_id, kind=kind)
         s.add(quiz)
         s.flush()
-        if oral:
-            s.add_all(Question(quiz_id=quiz.id, position=i, topic_id=q.topic_id, text=q.question, kind="open",
-                               options=[], correct=-1, explanation=q.reference_answer,
-                               source_chunk_id=q.source_chunk_id) for i, q in enumerate(generated))
-        else:
-            s.add_all(Question(quiz_id=quiz.id, position=i, topic_id=q.topic_id, text=q.question,
-                               options=q.options, correct=q.correct_index, explanation=q.explanation,
-                               source_chunk_id=q.source_chunk_id) for i, q in enumerate(generated))
+        rows = [s.get(Question, q.id) for q in taken] + [new_question(q, quiz.id) for q in generated[:need]]
+        random.shuffle(rows)
+        for i, row in enumerate(rows):
+            row.quiz_id, row.position = quiz.id, i
+        s.add_all(rows)
+        surplus = generated[need:]
+        if surplus:
+            pool = s.scalar(select(Quiz).where(Quiz.subject_id == subject_id, Quiz.kind == POOL_KIND))
+            if pool is None:
+                pool = Quiz(subject_id=subject_id, kind=POOL_KIND)
+                s.add(pool)
+                s.flush()
+            s.add_all(new_question(q, pool.id) for q in surplus)
         s.commit()
         quiz_id = quiz.id
     return get_quiz(user_id, quiz_id)  # с загруженными вопросами
@@ -381,7 +413,7 @@ async def create_quiz(user_id: int, subject_id: int, kind: str = "daily", n: int
 def get_quiz(user_id: int, quiz_id: int) -> Quiz:
     with SessionLocal() as s:
         quiz = s.get(Quiz, quiz_id)
-        if not quiz or quiz.subject.user_id != user_id:
+        if not quiz or quiz.subject.user_id != user_id or quiz.kind == POOL_KIND:
             raise UserError("Тест не найден.")
         quiz.questions  # загрузить вопросы
         return quiz
@@ -390,7 +422,7 @@ def get_quiz(user_id: int, quiz_id: int) -> Quiz:
 def answer_question(user_id: int, question_id: int, answer: int) -> Question:
     with SessionLocal() as s:
         q = s.get(Question, question_id)
-        if not q or q.quiz.subject.user_id != user_id:
+        if not q or q.quiz.subject.user_id != user_id or q.quiz.kind == POOL_KIND:
             raise UserError("Вопрос не найден.")
         if q.quiz.finished_at:
             raise UserError("Этот тест уже завершён.")
@@ -409,7 +441,7 @@ def _open_question(user_id: int, question_id: int) -> tuple[Question, str]:
     """Открытый вопрос и текст лекции для его проверки."""
     with SessionLocal() as s:
         q = s.get(Question, question_id)
-        if not q or q.quiz.subject.user_id != user_id:
+        if not q or q.quiz.subject.user_id != user_id or q.quiz.kind == POOL_KIND:
             raise UserError("Вопрос не найден.")
         if q.kind != "open":
             raise UserError("Это вопрос с вариантами ответа.")
@@ -419,26 +451,42 @@ def _open_question(user_id: int, question_id: int) -> tuple[Question, str]:
 
 
 async def answer_open(user_id: int, question_id: int, text: str) -> Question:
-    """Ответ своими словами (или расшифровка голосового) → ИИ сверяет с лекцией и ставит оценку 0..1."""
+    """Ответ своими словами (или расшифровка голосового) сохраняется без обращения к ИИ.
+    Все ответы теста ИИ проверяет одним запросом при завершении (grade_pending) — так экономится лимит."""
     text = (text or "").strip()[:8000]
     if not text:
         raise UserError("Ответ пустой. Напишите ответ или запишите голосовое.")
-    q, lecture = _open_question(user_id, question_id)
-    if q.score is not None:
-        return q  # уже оценён (повторное нажатие)
-    user = get_user(user_id)
-    try:
-        grade = await ai.grade_open_answer(q.text, q.explanation, lecture, text, user.lang)
-    except ai.AIError as e:
-        raise UserError(str(e))
+    _open_question(user_id, question_id)
     with SessionLocal() as s:
         q = s.get(Question, question_id)
-        if q.score is None:
+        q.just_answered = q.user_text is None  # False — повторная отправка, ответ уже принят
+        if q.just_answered:
             q.user_text = text
-            q.score = round(grade.score / 100, 3)
-            q.feedback = grade.feedback
             s.commit()
         return q
+
+
+async def grade_pending(user_id: int, quiz_id: int) -> int:
+    """Проверяет ИИ все ещё не оценённые открытые ответы теста одним запросом. Возвращает их число."""
+    quiz = get_quiz(user_id, quiz_id)
+    pending = [q for q in quiz.questions if q.kind == "open" and q.user_text is not None and q.score is None]
+    if not pending or quiz.finished_at:
+        return 0
+    user = get_user(user_id)
+    items = [{"question": q.text, "reference": q.explanation, "answer": q.user_text,
+              "lecture": chunk_text(q.source_chunk_id) if q.source_chunk_id else ""} for q in pending]
+    try:
+        grades = await ai.grade_open_answers(items, user.lang)
+    except ai.AIError as e:
+        raise UserError(f"{e} Ответы сохранены — нажмите «Завершить» ещё раз чуть позже.")
+    with SessionLocal() as s:
+        for q, g in zip(pending, grades):
+            row = s.get(Question, q.id)
+            if row.score is None:
+                row.score = round(g.score / 100, 3)
+                row.feedback = g.feedback
+        s.commit()
+    return len(pending)
 
 
 async def answer_voice(user_id: int, question_id: int, data: bytes, mime: str) -> tuple[Question, str]:
@@ -460,8 +508,11 @@ def finish_quiz(user_id: int, quiz_id: int) -> dict:
     """Подводит итог: обновляет освоение тем и ставит слабые темы на повторение."""
     with SessionLocal() as s:
         quiz = s.get(Quiz, quiz_id)
-        if not quiz or quiz.subject.user_id != user_id:
+        if not quiz or quiz.subject.user_id != user_id or quiz.kind == POOL_KIND:
             raise UserError("Тест не найден.")
+        if not quiz.finished_at and any(q.kind == "open" and q.user_text is not None and q.score is None
+                                         for q in quiz.questions):
+            raise UserError("Ответы ещё не проверены ИИ. Нажмите «Завершить» ещё раз.")
         answered = [q for q in quiz.questions if q.answered]
         per_topic: dict[int, list[float]] = {}
         for q in answered:

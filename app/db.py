@@ -146,7 +146,8 @@ class Question(Base):
 
     @property
     def answered(self) -> bool:
-        return self.score is not None if self.kind == "open" else self.user_answer is not None
+        # открытый ответ считается данным, как только студент его отправил (оценку ИИ ставит в конце теста)
+        return self.user_text is not None if self.kind == "open" else self.user_answer is not None
 
     @property
     def mark(self) -> float:

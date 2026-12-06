@@ -22,6 +22,17 @@ GEMINI_API_KEY = env("GEMINI_API_KEY")
 # Модели, которые выполняют работу ИИ.
 CLAUDE_MODEL = env("CLAUDE_MODEL", "claude-opus-5-5")
 GEMINI_MODEL = env("GEMINI_MODEL", "gemini-3.5-flash-lite")
+# Запасные модели Gemini: у каждой свой бесплатный лимит. Когда у основной лимит исчерпан
+# (или она перегружена), запрос уходит к следующей по списку.
+GEMINI_FALLBACK_MODELS = [m.strip() for m in env(
+    "GEMINI_FALLBACK_MODELS", "gemini-3.1-flash-lite,gemini-3.5-flash,gemma-4-26b-a4b-it,gemma-4-31b-it"
+).split(",") if m.strip()]
+
+# Groq — запасной бесплатный провайдер (console.groq.com): текст и распознавание речи (Whisper).
+# Включается, только если задан ключ; используется, когда у всех моделей Gemini лимит исчерпан.
+GROQ_API_KEY = env("GROQ_API_KEY")
+GROQ_MODEL = env("GROQ_MODEL", "llama-3.3-70b-versatile")
+GROQ_STT_MODEL = env("GROQ_STT_MODEL", "whisper-large-v3")
 
 # Провайдер ИИ: claude | gemini | mock. Если не указан — выбирается по тому,
 # какой ключ задан (сначала Claude, потом Gemini), иначе тестовый режим без ИИ.

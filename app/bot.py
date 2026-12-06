@@ -642,8 +642,21 @@ async def cb_quiz_count(cb: CallbackQuery, bot: Bot, state: FSMContext):
 
 
 async def finish_and_report(msg: Message, user, quiz_id: int, state: FSMContext):
+    quiz = svc.get_quiz(user.id, quiz_id)
+    oral = any(q.kind == "open" for q in quiz.questions)
+    if oral and not quiz.finished_at:
+        status = await msg.answer(t("grading", user.lang))
+        try:
+            await svc.grade_pending(user.id, quiz_id)  # все устные ответы — одним запросом к ИИ
+        except svc.UserError as e:
+            await status.edit_text(t("error", user.lang, msg=esc(str(e))),
+                                   reply_markup=kb([(t("btn_finish_retry", user.lang), f"qfin:{quiz_id}")]))
+            return
+        await status.delete()
     await state.clear()
     res = svc.finish_quiz(user.id, quiz_id)
+    if oral:
+        await send_open_review(msg, user, quiz_id)
     lines = [t("result", user.lang, c=res["correct"], t=res["total"])]
     if res["open"]:
         lines.append(t("result_open", user.lang, p=round(100 * (res["score"] or 0))))
@@ -658,6 +671,42 @@ async def finish_and_report(msg: Message, user, quiz_id: int, state: FSMContext)
     if weak:
         buttons.insert(1, [(t("btn_review", user.lang), "quiz:review")])
     await msg.answer("\n".join(lines), reply_markup=kb(*buttons))
+
+
+async def send_open_review(msg: Message, user, quiz_id: int):
+    """Разбор устного теста: по каждому вопросу оценка, отзыв ИИ и эталон (сообщениями до ~3500 символов)."""
+    quiz = svc.get_quiz(user.id, quiz_id)
+    blocks = []
+    for i, q in enumerate([q for q in quiz.questions if q.kind == "open"], 1):
+        if q.user_text is None:
+            continue
+        pct = round(100 * (q.score or 0))
+        icon = "🟢" if pct >= 85 else "🟡" if pct >= 60 else "🔴"
+        blocks.append(f"<b>{i}. {esc(q.text[:300])}</b>\n{icon} <b>{t('open_score', user.lang, p=pct)}</b> "
+                      f"{esc((q.feedback or '')[:700])}\n{t('open_reference', user.lang, text=esc(q.explanation[:700]))}")
+    msg_text = t("open_review_title", user.lang)
+    for b in blocks:
+        if len(msg_text) + len(b) > 3500:
+            await msg.answer(msg_text)
+            msg_text = ""
+        msg_text += ("\n\n" if msg_text else "") + b
+    if msg_text:
+        await msg.answer(msg_text)
+
+
+@router.callback_query(F.data.startswith("qfin:"))
+async def cb_finish_retry(cb: CallbackQuery, state: FSMContext):
+    """Повторная проверка ответов, если в прошлый раз ИИ был недоступен."""
+    user = _user(cb)
+    await cb.answer()
+    try:
+        await cb.message.edit_reply_markup(reply_markup=None)
+    except Exception:
+        pass
+    try:
+        await finish_and_report(cb.message, user, int(cb.data.split(":")[1]), state)
+    except svc.UserError as e:
+        await cb.message.answer(t("error", user.lang, msg=esc(str(e))))
 
 
 async def next_or_finish(msg: Message, user, quiz_id: int, state: FSMContext):
@@ -677,7 +726,7 @@ async def on_open_answer(msg: Message, state: FSMContext, bot: Bot):
     if not qid:
         await state.clear()
         return
-    status = await msg.answer(t("open_checking_voice" if (msg.voice or msg.audio) else "open_checking", user.lang))
+    status = await msg.answer(t("open_checking_voice" if (msg.voice or msg.audio) else "open_saving", user.lang))
     await bot.send_chat_action(msg.chat.id, ChatAction.TYPING)
     transcript = None
     try:
@@ -699,16 +748,13 @@ async def on_open_answer(msg: Message, state: FSMContext, bot: Bot):
         log.exception("open answer failed")
         await status.edit_text(t("error", user.lang, msg=t("voice_failed", user.lang)))
         return
-    pct = round(100 * (q.score or 0))
-    icon = "🟢" if pct >= 85 else "🟡" if pct >= 60 else "🔴"
+    if not getattr(q, "just_answered", True):
+        await status.delete()  # ответ на этот вопрос уже принят (повторная отправка)
+        return
     parts = []
     if transcript:
         parts.append(t("open_transcript", user.lang, text=esc(transcript[:1500])))
-    parts.append(f"{icon} <b>{t('open_score', user.lang, p=pct)}</b>\n{esc(q.feedback)}")
-    parts.append(t("open_reference", user.lang, text=esc(q.explanation)))
-    src = svc.chunk_source(q.source_chunk_id)
-    if src:
-        parts.append(f"<i>{t('source', user.lang, src=esc(src))}</i>")
+    parts.append(t("open_saved", user.lang))
     await status.edit_text("\n\n".join(parts))
     await next_or_finish(msg, user, q.quiz_id, state)
 
