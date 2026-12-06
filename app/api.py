@@ -270,7 +270,7 @@ def build_plan(subject_id: int, uid: int = Depends(current_user_id)):
 
 class QuizIn(BaseModel):
     kind: str = "daily"
-    n: int | None = None  # количество вопросов (3–30); по умолчанию 10, итоговый — 15
+    n: int | None = None  # количество вопросов (3–100, больше 20 — пачками по 20); по умолчанию 10, итоговый — 15
 
 
 @app.post("/api/subjects/{subject_id}/quiz")

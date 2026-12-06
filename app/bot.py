@@ -563,11 +563,43 @@ async def ask_count(msg: Message, user, kind: str):
         await msg.answer(t("no_subject", user.lang))
         return
     default = svc.DEFAULT_N.get(kind, 10)
-    counts = sorted({5, 10, 15, 20, svc.MAX_N, default})
+    counts = sorted({5, 10, 15, 20, 30, 50, default})
     key = "count_oral" if subj.exam_format == "oral" else "count_test"
-    await msg.answer(t(key, user.lang, kind=t(f"kind_{kind}", user.lang), d=default),
-                     reply_markup=kb([((f"• {n} •" if n == default else str(n)), f"qn:{kind}:{n}") for n in counts],
+    btns = [((f"• {n} •" if n == default else str(n)), f"qn:{kind}:{n}") for n in counts]
+    await msg.answer(t(key, user.lang, kind=t(f"kind_{kind}", user.lang), d=default, max=svc.MAX_N),
+                     reply_markup=kb(btns[:4], btns[4:] + [(t("btn_custom_n", user.lang), f"qcustom:{kind}")],
                                      [(t("btn_format", user.lang), "fmtmenu")]))
+
+
+class CustomCount(StatesGroup):
+    """Своё число вопросов: для теста (kind) или для викторины Quizizz (kind = "vic")."""
+    wait = State()
+
+
+@router.callback_query(F.data.startswith("qcustom:"))
+async def cb_custom_count(cb: CallbackQuery, state: FSMContext):
+    user = _user(cb)
+    await cb.answer()
+    await state.update_data(count_kind=cb.data.split(":", 1)[1])
+    await state.set_state(CustomCount.wait)
+    await cb.message.answer(t("ask_custom_n", user.lang, min=svc.MIN_N, max=svc.MAX_N))
+
+
+@router.message(CustomCount.wait, F.text & ~F.text.startswith("/"))
+async def on_custom_count(msg: Message, state: FSMContext, bot: Bot):
+    user = _user(msg)
+    txt = msg.text.strip()
+    if not txt.isdigit() or not (svc.MIN_N <= int(txt) <= svc.MAX_N):
+        await msg.answer(t("bad_custom_n", user.lang, min=svc.MIN_N, max=svc.MAX_N))
+        return
+    kind = (await state.get_data()).get("count_kind", "daily")
+    n = int(txt)
+    if kind == "vic":
+        from .bot_quiz import generate_with_count
+        await generate_with_count(msg, user, state, bot, n)  # сама очищает состояние
+        return
+    await state.clear()
+    await start_quiz(msg, user, kind, bot, state, n)
 
 
 async def start_quiz(msg: Message, user, kind: str, bot: Bot, state: FSMContext, n: int | None = None):

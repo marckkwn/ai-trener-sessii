@@ -93,8 +93,10 @@ async def cb_topics_next(cb: CallbackQuery, state: FSMContext):
         await cb.answer(t("vic_pick_one", user.lang), show_alert=True)
         return
     await cb.answer()
-    await cb.message.answer(t("vic_count", user.lang, n=len(data["sel"])),
-                            reply_markup=kb([(str(n), f"vn:{n}") for n in (5, 10, 15, 20)]))
+    await cb.message.answer(t("vic_count", user.lang, n=len(data["sel"]), max=svc.MAX_N),
+                            reply_markup=kb([(str(n), f"vn:{n}") for n in (5, 10, 15, 20)],
+                                            [(str(n), f"vn:{n}") for n in (30, 50)]
+                                            + [(t("btn_custom_n", user.lang), "qcustom:vic")]))
 
 
 @router.callback_query(F.data.startswith("vn:"))
@@ -105,13 +107,21 @@ async def cb_count(cb: CallbackQuery, state: FSMContext, bot: Bot):
         await cb.answer(t("vic_pick_one", user.lang), show_alert=True)
         return
     await cb.answer()
-    n = int(cb.data.split(":")[1])
+    await generate_with_count(cb.message, user, state, bot, int(cb.data.split(":")[1]))
+
+
+async def generate_with_count(msg: Message, user, state: FSMContext, bot: Bot, n: int):
+    """Составляет викторину на n вопросов по темам из состояния (sel, subject_id, victorina_id)."""
+    data = await state.get_data()
+    await state.clear()
+    if not data.get("sel"):
+        await msg.answer(t("vic_pick_one", user.lang))
+        return
     subj = svc.get_subject(user.id, data["subject_id"])
     vid = data.get("victorina_id") or svc.create_victorina(
         user.id, f"{subj.title} — {date.today():%d.%m.%Y}", subject_id=subj.id).id
-    await state.clear()
-    status = await cb.message.answer(t("vic_generating", user.lang, n=n))
-    await bot.send_chat_action(cb.message.chat.id, ChatAction.TYPING)
+    status = await msg.answer(t("vic_generating", user.lang, n=n))
+    await bot.send_chat_action(msg.chat.id, ChatAction.TYPING)
     try:
         await svc.generate_victorina(user.id, vid, data["sel"], n)
     except svc.UserError as e:
@@ -122,7 +132,7 @@ async def cb_count(cb: CallbackQuery, state: FSMContext, bot: Bot):
         await status.edit_text(t("error", user.lang, msg=t("quiz_failed", user.lang)))
         return
     await status.delete()
-    await show_victorina(cb.message, user, vid)
+    await show_victorina(msg, user, vid)
 
 
 # ---------- Просмотр и выбор вопросов ----------

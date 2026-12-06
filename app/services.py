@@ -312,7 +312,7 @@ def pool_kind(lang: str) -> str:
 def is_pool(kind: str) -> bool:
     return (kind or "").startswith(POOL_KIND)
 DEFAULT_N = {"daily": 10, "extra": 10, "review": 10, "final": 15}
-MIN_N, MAX_N = 3, 30
+MIN_N, MAX_N = 3, 100  # больше 20 вопросов ИИ составляет пачками по 20 (1 запрос на пачку)
 
 
 def _asked_before(subject_id: int, topic_ids: set[int]) -> list[str]:
@@ -372,7 +372,8 @@ async def create_quiz(user_id: int, subject_id: int, kind: str = "daily", n: int
     generated = []
     if need > 0:
         # Генерируем с запасом: лишние вопросы лягут в запас и пойдут в следующий тест без обращения к ИИ
-        ask_n = min(MAX_N, need + n)
+        # Добираем последнюю пачку до полной: лишние вопросы лягут в запас без дополнительных запросов к ИИ
+        ask_n = need + (-need) % ai.BATCH
         avoid = avoid + [q.text for q in stock]
         chunks = _gather_chunks(chosen)
         topics_arg = [{"id": t.id, "title": t.title} for t in chosen]
@@ -778,6 +779,7 @@ async def generate_victorina(user_id: int, victorina_id: int, topic_ids: list[in
     chosen = [t for t in topics_of(v.subject_id) if t.id in set(topic_ids)]
     if not chosen:
         raise UserError("Выберите хотя бы одну тему.")
+    n = max(MIN_N, min(MAX_N, int(n)))
     user = get_user(user_id)
     try:
         generated = await ai.generate_questions([{"id": t.id, "title": t.title} for t in chosen],

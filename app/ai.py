@@ -469,10 +469,10 @@ def _avoid_txt(avoid: list[str] | None) -> str:
     return f"\n\nЭти вопросы студент уже проходил — не повторяй их и не перефразируй, спроси о другом:\n{lines}"
 
 
-async def generate_questions(topics: list[dict], chunks: dict[int, str], n_questions: int,
-                             lang: str, topic_chunks: dict[int, list[int]] | None = None,
-                             avoid: list[str] | None = None) -> list[_QuestionOut]:
-    """topics: [{id, title}], chunks: {id фрагмента: текст}, topic_chunks: {id темы: [id фрагментов]}.
+async def _generate_questions_once(topics: list[dict], chunks: dict[int, str], n_questions: int,
+                                   lang: str, topic_chunks: dict[int, list[int]] | None = None,
+                                   avoid: list[str] | None = None) -> list[_QuestionOut]:
+    """Один запрос к ИИ (до BATCH вопросов). topics: [{id, title}], chunks: {id фрагмента: текст}.
     avoid — тексты уже заданных вопросов (для «Пройти ещё»)."""
     if AI_PROVIDER == "mock":
         return _mock_questions(topics, chunks, n_questions + len(avoid or []), topic_chunks or {})[-n_questions:]
@@ -553,9 +553,9 @@ def _mock_open_questions(topics: list[dict], chunks: dict[int, str], n: int,
     return out
 
 
-async def generate_open_questions(topics: list[dict], chunks: dict[int, str], n_questions: int, lang: str,
-                                  topic_chunks: dict[int, list[int]] | None = None,
-                                  avoid: list[str] | None = None) -> list[_OpenQOut]:
+async def _generate_open_questions_once(topics: list[dict], chunks: dict[int, str], n_questions: int, lang: str,
+                                        topic_chunks: dict[int, list[int]] | None = None,
+                                        avoid: list[str] | None = None) -> list[_OpenQOut]:
     if AI_PROVIDER == "mock":
         return _mock_open_questions(topics, chunks, n_questions + len(avoid or []), topic_chunks or {})[-n_questions:]
     topics_txt = "\n".join(f"- id {t['id']}: {t['title']}" for t in topics)
@@ -573,6 +573,47 @@ async def generate_open_questions(topics: list[dict], chunks: dict[int, str], n_
     if not good:
         raise AIError("ИИ не смог составить вопросы по этим темам. Попробуйте ещё раз.")
     return good[:n_questions]
+
+
+# Большой тест составляется пачками: в один ответ ИИ надёжно помещается около 20 вопросов.
+BATCH = 20
+
+
+async def _in_batches(once, topics, chunks, n_questions, lang, topic_chunks, avoid):
+    """Вызывает генератор пачками по BATCH, передавая уже составленные вопросы в avoid, чтобы не было повторов.
+    Если ИИ сломался на второй и следующих пачках — возвращает то, что успели составить."""
+    out: list = []
+    avoid = list(avoid or [])
+    empty_rounds = 0
+    while len(out) < n_questions and empty_rounds < 2:
+        need = min(BATCH, n_questions - len(out))
+        try:
+            got = await once(topics, chunks, need, lang, topic_chunks=topic_chunks, avoid=avoid)
+        except AIError:
+            if not out:
+                raise
+            log.warning("пачка вопросов не составлена — отдаём %s из %s", len(out), n_questions)
+            break
+        seen = {q.question.strip().lower() for q in out} | {a.strip().lower() for a in avoid}
+        fresh = [q for q in got if q.question.strip().lower() not in seen]
+        empty_rounds = 0 if fresh else empty_rounds + 1
+        out += fresh
+        avoid += [q.question for q in fresh]
+    return out[:n_questions]
+
+
+async def generate_questions(topics: list[dict], chunks: dict[int, str], n_questions: int,
+                             lang: str, topic_chunks: dict[int, list[int]] | None = None,
+                             avoid: list[str] | None = None) -> list[_QuestionOut]:
+    """Вопросы с 4 вариантами; больше BATCH — несколькими запросами."""
+    return await _in_batches(_generate_questions_once, topics, chunks, n_questions, lang, topic_chunks, avoid)
+
+
+async def generate_open_questions(topics: list[dict], chunks: dict[int, str], n_questions: int, lang: str,
+                                  topic_chunks: dict[int, list[int]] | None = None,
+                                  avoid: list[str] | None = None) -> list[_OpenQOut]:
+    """Открытые вопросы устного зачёта; больше BATCH — несколькими запросами."""
+    return await _in_batches(_generate_open_questions_once, topics, chunks, n_questions, lang, topic_chunks, avoid)
 
 
 def _mock_grade(reference: str, answer: str) -> _GradeOut:
@@ -595,7 +636,13 @@ class _BatchGradeOut(BaseModel):
 
 async def grade_open_answers(items: list[dict], lang: str) -> list[_GradeOut]:
     """Все ответы устного теста — ОДНИМ запросом к ИИ (экономит бесплатный лимит).
-    items: [{question, reference, lecture, answer}]. Возвращает оценки в том же порядке."""
+    items: [{question, reference, lecture, answer}]. Возвращает оценки в том же порядке.
+    Больше BATCH ответов — несколькими запросами по BATCH, чтобы ответ ИИ не обрезался."""
+    if len(items) > BATCH:
+        res: list[_GradeOut] = []
+        for k in range(0, len(items), BATCH):
+            res += await grade_open_answers(items[k:k + BATCH], lang)
+        return res
     out: list[_GradeOut | None] = [None] * len(items)
     todo = []
     for i, it in enumerate(items):
