@@ -438,6 +438,8 @@ function showCountPicker(kind) {
     const n = Math.max(3, Math.min(100, parseInt($("#q-count").value, 10) || def));
     e.target.textContent = "ИИ составляет вопросы…";
     state.quiz = await api(`/api/subjects/${state.current}/quiz`, { method: "POST", body: { kind, n } });
+    const got = state.quiz.questions?.length || 0;
+    if (got && got < n) toast(`По вашим лекциям получилось ${got} разных вопросов из ${n}. Загрузите ещё материалы, чтобы вопросов было больше.`);
     state.qIndex = 0;
     renderQuestion();
   });
@@ -452,6 +454,7 @@ function renderQuestion() {
   $("#q-body").innerHTML = `
     <div class="q-topic">${esc(q.topic)}</div>
     <div class="q-text">${esc(q.text)}</div>
+    ${q.has_photo ? `<img class="q-photo" src="/api/questions/${q.id}/image" alt="Фото к вопросу">` : ""}
     ${q.options.map((o, i) => `<button class="option" data-i="${i}">${"ABCD"[i]}) ${esc(o)}</button>`).join("")}
     <div id="q-feedback"></div>`;
   document.querySelectorAll(".option").forEach((b) => (b.onclick = () => answer(+b.dataset.i)));
