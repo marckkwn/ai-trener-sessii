@@ -10,7 +10,7 @@ from . import ai
 from .config import MAX_MATERIAL_CHARS, WEB_APP_URL
 from .db import (Chunk, LoginToken, Material, PlanDay, Question, Quiz, SessionLocal, Subject, Topic, User,
                  VQuestion, Victorina)
-from .ingest import IngestError, _normalize, extract_text, images_text, split_chunks
+from .ingest import IngestError, _normalize, extract_text, extract_with_images, images_text, split_chunks
 
 WEAK = 0.7          # ниже этого доля верных ответов — тема слабая
 MASTERED = 0.85     # выше — тема выучена, в новый план её не ставим
@@ -846,11 +846,12 @@ def _compact_photo(data: bytes) -> bytes:
     return out.getvalue()
 
 
-def _question_photo(page: int, photos: list[bytes] | None) -> dict:
-    """Поля фото для вопроса. Фото одно → оно у всех вопросов; фото несколько → страница из текста (1-based)."""
+def _question_photo(page: int, photos: list[bytes] | None, strict: bool = False) -> dict:
+    """Поля фото для вопроса. Фото одно → оно у всех вопросов; фото несколько → страница из текста (1-based).
+    strict=True (картинки из документа): фото только по номеру из метки, без «одно фото на всех»."""
     if not photos:
         return {}
-    if len(photos) == 1:
+    if len(photos) == 1 and not strict:
         idx = 0
     elif 1 <= page <= len(photos):
         idx = page - 1
@@ -860,9 +861,10 @@ def _question_photo(page: int, photos: list[bytes] | None) -> dict:
 
 
 async def import_questions(user_id: int, victorina_id: int, text: str,
-                           photos: list[bytes] | None = None) -> int:
+                           photos: list[bytes] | None = None, strict: bool = False) -> int:
     """Готовые вопросы пользователя (любой формат) → вопросы викторины.
-    photos — фото, с которых распознан текст: вопрос сохраняет своё фото (если его удалось привязать)."""
+    photos — фото (или картинки из документа), с которых распознан текст: вопрос сохраняет своё фото,
+    если его удалось привязать. strict — см. _question_photo."""
     get_victorina(user_id, victorina_id)
     if len(text.strip()) < 10:
         raise UserError("Не нашёл вопросов в сообщении.")
@@ -875,7 +877,7 @@ async def import_questions(user_id: int, victorina_id: int, text: str,
                         "или строкой «Ответ: B» — пример есть в подсказке /import.")
     return _append_vquestions(victorina_id, [
         {"text": q.question, "options": q.options[:5], "correct": q.correct_index,
-         "explanation": q.explanation, "source": "user", **_question_photo(q.page, photos)} for q in parsed])
+         "explanation": q.explanation, "source": "user", **_question_photo(q.page, photos, strict)} for q in parsed])
 
 
 def vquestion_photo(user_id: int, question_id: int) -> bytes | None:
@@ -907,6 +909,18 @@ async def text_from_images(images: list[tuple[bytes, str]], progress=None) -> st
         return _normalize(await images_text(images, progress))
     except (IngestError, ai.AIError) as e:
         raise UserError(str(e))
+
+
+async def text_and_images_from_upload(filename: str, data: bytes, progress=None) -> tuple[str, list[bytes]]:
+    """Текст и картинки из файла с вопросами. Картинки есть в PDF и DOCX: в тексте они стоят как
+    «[картинка N]» на своём месте. Для остальных форматов картинок нет."""
+    ext = filename.lower().rsplit(".", 1)[-1] if "." in filename else ""
+    if ext in ("pdf", "docx"):
+        try:
+            return await extract_with_images(filename, data, progress)
+        except (IngestError, ai.AIError) as e:
+            raise UserError(str(e))
+    return await text_from_upload(filename, data, progress), []
 
 
 async def text_from_upload(filename: str, data: bytes, progress=None) -> str:

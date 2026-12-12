@@ -18,6 +18,8 @@ from dataclasses import dataclass, field
 OPTION_RE = re.compile(r"^\s*(?:([A-Ea-eАБВГДабвгд]|[1-5])\s*[\).:]|[-•–])\s*(.+?)\s*$")
 ANSWER_RE = re.compile(r"^\s*(?:правильный\s+)?(?:ответ|жауап|answer|дұрыс\s+жауап)\s*[:\-–]\s*(.+?)\s*$", re.I)
 QNUM_RE = re.compile(r"^\s*(?:\d{1,3}\s*[\.\)]|вопрос\s*\d+[:.]?|сұрақ\s*\d+[:.]?)\s*", re.I)
+NEW_Q_RE = re.compile(r"^\s*(?:вопрос|сұрақ)\s*\d+", re.I)  # «Вопрос 2. …» всегда начинает новый вопрос
+MARK_IMG_RE = re.compile(r"\[картинка\s*(\d+)\]", re.I)  # метка картинки из DOCX: номер картинки в документе
 MARK_RE = re.compile(r"\s*(?:\*|\(\+\)|\+|✅|✔|\(верно\)|\(правильно\)|\(дұрыс\))\s*$", re.I)
 LETTERS = {c: i for i, c in enumerate("abcde")} | {c: i for i, c in enumerate("абвгд")}
 
@@ -46,6 +48,7 @@ def _letter_index(token: str, options: list[str]) -> int:
 def parse_simple(text: str) -> list[ParsedQuestion]:
     questions: list[ParsedQuestion] = []
     cur: ParsedQuestion | None = None
+    pending_page = 0  # метка картинки стоит до начала вопроса — она относится к следующему вопросу
 
     def flush():
         nonlocal cur
@@ -57,12 +60,27 @@ def parse_simple(text: str) -> list[ParsedQuestion]:
 
     for raw in text.splitlines():
         line = raw.strip()
+        marker = MARK_IMG_RE.search(line)
+        if marker:  # картинка стоит перед текстом вопроса: она относится к текущему вопросу, если его варианты ещё
+            # не начались, иначе — к следующему (картинка после вариантов уже принадлежит новому вопросу)
+            if cur is not None and cur.options:
+                flush()
+            if cur is not None:
+                cur.page = int(marker.group(1))
+            else:
+                pending_page = int(marker.group(1))
+            line = MARK_IMG_RE.sub("", line).strip()
+            if not line:
+                continue
         if not line:
             if cur and cur.options:
                 flush()
             continue
+        if cur is not None and NEW_Q_RE.match(line):
+            flush()  # предыдущий вопрос без вариантов (например, заголовок) отбрасываем
         if cur is None:
-            cur, letter_style = ParsedQuestion(question=QNUM_RE.sub("", line)), False
+            cur, letter_style = ParsedQuestion(question=QNUM_RE.sub("", line), page=pending_page), False
+            pending_page = 0
             continue
         ans = ANSWER_RE.match(line)
         if ans:

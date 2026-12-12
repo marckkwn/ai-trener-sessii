@@ -377,8 +377,8 @@ class _ParsedQ(BaseModel):
     options: list[str] = Field(description="Варианты ответа в исходном порядке, 2–5 штук")
     correct_index: int = Field(description="Номер правильного варианта, с 0")
     explanation: str = Field(description="Пояснение, если оно есть в тексте, иначе пустая строка")
-    page: int = Field(default=0, description="Номер страницы (фото), где напечатан вопрос, по пометкам «Страница N»; "
-                                             "0, если пометок нет или номер неизвестен")
+    page: int = Field(default=0, description="Номер картинки или страницы для вопроса: N из метки «[картинка N]» "
+                                             "в тексте вопроса или из пометки «Страница N»; 0, если их нет")
 
 
 class _ParsedOut(BaseModel):
@@ -391,28 +391,36 @@ PARSE_SYSTEM = (
     "(звёздочка, плюс, жирный шрифт, строка «Ответ: …», ключ ответов в конце и т.п.). "
     "Не придумывай вопросы, варианты или правильные ответы и не исправляй формулировки. "
     "Если для вопроса в тексте нет правильного ответа или вариантов, пропусти его. "
-    "Если перед частями текста стоят пометки «Страница N», укажи в поле page номер страницы, где напечатан вопрос."
+    "Если перед частями текста стоят пометки «Страница N», укажи в поле page номер страницы, где напечатан вопрос. "
+    "Метки «[картинка N]» обозначают картинки на месте в документе: если картинка относится к вопросу "
+    "(стоит рядом с его текстом или в нём упомянута), укажи в поле page её номер N."
 )
 
 
 async def parse_questions(text: str) -> list:
     """Готовые вопросы с ответами в любом формате → список вопросов.
     В режиме mock (или если ИИ ничего не нашёл) работает простой разборщик quiz_parse."""
-    from .quiz_parse import ParsedQuestion, parse_simple
+    from .quiz_parse import MARK_IMG_RE, ParsedQuestion, parse_simple
+
+    def clean(items: list) -> list:
+        for q in items:  # метки «[картинка N]» нужны только для связи с картинкой, в тексте вопроса их не показываем
+            q.question = MARK_IMG_RE.sub("", q.question).strip()
+        return items
+
     simple = parse_simple(text)
     if AI_PROVIDER == "mock":
-        return simple
+        return clean(simple)
     try:
         result = await _ask_json(PARSE_SYSTEM, _text(f"Текст с вопросами:\n\n{text}"), _ParsedOut, "low")
     except AIError:
         if simple:
-            return simple
+            return clean(simple)
         raise
     parsed = [ParsedQuestion(q.question.strip(), [o.strip() for o in q.options], q.correct_index, q.explanation,
                              page=max(0, q.page))
               for q in result.questions
               if 2 <= len(q.options) <= 5 and 0 <= q.correct_index < len(q.options) and q.question.strip()]
-    return parsed if len(parsed) >= len(simple) else simple
+    return clean(parsed if len(parsed) >= len(simple) else simple)
 
 
 # ---------- 3. Вопросы для теста ----------
