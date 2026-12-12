@@ -46,6 +46,16 @@ async def main():
     got = await ai._in_batches(same_once, TOPICS, CHUNKS, 30, "ru", None, None)
     assert len(got) == 3 and len(sizes) == 3, (len(got), sizes)
 
+    # 2б. ИИ каждый раз присылает по 1 новому вопросу → не больше 5 + 2 запросов на 100 вопросов
+    sizes.clear()
+
+    async def stingy_once(topics, chunks, need, lang, topic_chunks=None, avoid=None):
+        sizes.append(need)
+        return [SimpleNamespace(question=f"Скупой {len(sizes)}")]
+
+    got = await ai._in_batches(stingy_once, TOPICS, CHUNKS, 100, "ru", None, None)
+    assert len(sizes) == 7 and len(got) == 7, (len(sizes), len(got))
+
     # 3. Вторая пачка упала → отдаём то, что успели; первая упала → ошибка наружу
     n_calls = 0
 
