@@ -10,7 +10,7 @@ from aiogram.enums import ChatAction, ParseMode
 from aiogram.filters import Command, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import CallbackQuery, InlineKeyboardButton, Message, WebAppInfo
+from aiogram.types import BufferedInputFile, CallbackQuery, InlineKeyboardButton, Message, WebAppInfo
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 from . import services as svc
@@ -589,7 +589,7 @@ async def cb_custom_count(cb: CallbackQuery, state: FSMContext):
 async def on_custom_count(msg: Message, state: FSMContext, bot: Bot):
     user = _user(msg)
     txt = msg.text.strip()
-    if not txt.isdigit() or not (svc.MIN_N <= int(txt) <= svc.MAX_N):
+    if not (txt.isascii() and txt.isdecimal()) or not (svc.MIN_N <= int(txt) <= svc.MAX_N):
         await msg.answer(t("bad_custom_n", user.lang, min=svc.MIN_N, max=svc.MAX_N))
         return
     kind = (await state.get_data()).get("count_kind", "daily")
@@ -620,6 +620,8 @@ async def start_quiz(msg: Message, user, kind: str, bot: Bot, state: FSMContext,
         await status.edit_text(t("error", user.lang, msg=t("quiz_failed", user.lang)))
         return
     await status.delete()
+    if n and len(quiz.questions) < n:
+        await msg.answer(t("fewer_q", user.lang, got=len(quiz.questions), n=n))
     await send_question(msg, user, quiz, 0, state)
 
 
@@ -631,6 +633,10 @@ async def send_question(msg: Message, user, quiz, index: int, state: FSMContext)
         await state.update_data(open_qid=q.id)
         await msg.answer(head + "\n\n" + t("open_hint", user.lang))
         return
+    if q.has_photo:  # вопрос студента с фото: картинка идёт перед текстом вопроса
+        data = svc.question_photo(user.id, q.id)
+        if data:
+            await msg.answer_photo(BufferedInputFile(data, filename="question.jpg"))
     opts = "\n".join(f"{LETTERS[i]}) {esc(o)}" for i, o in enumerate(q.options))
     await msg.answer(head + "\n\n" + opts,
                      reply_markup=kb([(LETTERS[i], f"ans:{q.id}:{i}") for i in range(len(q.options))]))

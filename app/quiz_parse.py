@@ -28,6 +28,7 @@ class ParsedQuestion:
     options: list[str] = field(default_factory=list)
     correct_index: int = -1
     explanation: str = ""
+    page: int = 0  # номер фото/страницы, на которой напечатан вопрос (0 — неизвестно)
 
 
 def _letter_index(token: str, options: list[str]) -> int:

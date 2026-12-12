@@ -377,6 +377,8 @@ class _ParsedQ(BaseModel):
     options: list[str] = Field(description="Варианты ответа в исходном порядке, 2–5 штук")
     correct_index: int = Field(description="Номер правильного варианта, с 0")
     explanation: str = Field(description="Пояснение, если оно есть в тексте, иначе пустая строка")
+    page: int = Field(default=0, description="Номер страницы (фото), где напечатан вопрос, по пометкам «Страница N»; "
+                                             "0, если пометок нет или номер неизвестен")
 
 
 class _ParsedOut(BaseModel):
@@ -388,7 +390,8 @@ PARSE_SYSTEM = (
     "Извлеки КАЖДЫЙ вопрос с вариантами ответа и отметь правильный вариант так, как он указан в тексте "
     "(звёздочка, плюс, жирный шрифт, строка «Ответ: …», ключ ответов в конце и т.п.). "
     "Не придумывай вопросы, варианты или правильные ответы и не исправляй формулировки. "
-    "Если для вопроса в тексте нет правильного ответа или вариантов, пропусти его."
+    "Если для вопроса в тексте нет правильного ответа или вариантов, пропусти его. "
+    "Если перед частями текста стоят пометки «Страница N», укажи в поле page номер страницы, где напечатан вопрос."
 )
 
 
@@ -405,7 +408,8 @@ async def parse_questions(text: str) -> list:
         if simple:
             return simple
         raise
-    parsed = [ParsedQuestion(q.question.strip(), [o.strip() for o in q.options], q.correct_index, q.explanation)
+    parsed = [ParsedQuestion(q.question.strip(), [o.strip() for o in q.options], q.correct_index, q.explanation,
+                             page=max(0, q.page))
               for q in result.questions
               if 2 <= len(q.options) <= 5 and 0 <= q.correct_index < len(q.options) and q.question.strip()]
     return parsed if len(parsed) >= len(simple) else simple
@@ -585,7 +589,9 @@ async def _in_batches(once, topics, chunks, n_questions, lang, topic_chunks, avo
     out: list = []
     avoid = list(avoid or [])
     empty_rounds = 0
-    while len(out) < n_questions and empty_rounds < 2:
+    rounds_left = -(-n_questions // BATCH) + 2  # если ИИ присылает меньше, чем просили, — не больше 2 лишних запросов
+    while len(out) < n_questions and empty_rounds < 2 and rounds_left > 0:
+        rounds_left -= 1
         need = min(BATCH, n_questions - len(out))
         try:
             got = await once(topics, chunks, need, lang, topic_chunks=topic_chunks, avoid=avoid)

@@ -8,7 +8,7 @@ from urllib.parse import parse_qsl
 from datetime import date
 
 from fastapi import Depends, FastAPI, File, HTTPException, Request, UploadFile
-from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -281,7 +281,8 @@ async def new_quiz(subject_id: int, body: QuizIn, uid: int = Depends(current_use
     titles = {t.id: t.title for t in svc.topics_of(subject_id)}
     return {"id": quiz.id, "kind": quiz.kind,
             "questions": [{"id": q.id, "kind": q.kind, "text": q.text, "options": q.options,
-                           "topic": titles.get(q.topic_id, "")} for q in quiz.questions]}
+                           "topic": titles.get(q.topic_id, ""), "has_photo": q.has_photo}
+                          for q in quiz.questions]}
 
 
 @app.get("/api/quizzes/{quiz_id}")
@@ -290,8 +291,17 @@ def quiz_details(quiz_id: int, uid: int = Depends(current_user_id)):
     return {"id": quiz.id, "kind": quiz.kind, "score": quiz.score,
             "questions": [{"id": q.id, "kind": q.kind, "text": q.text, "options": q.options, "correct": q.correct,
                            "user_answer": q.user_answer, "user_text": q.user_text, "score": q.score,
-                           "feedback": q.feedback, "explanation": q.explanation,
+                           "feedback": q.feedback, "explanation": q.explanation, "has_photo": q.has_photo,
                            "source": svc.chunk_source(q.source_chunk_id)} for q in quiz.questions]}
+
+
+@app.get("/api/questions/{question_id}/image")
+def test_question_image(question_id: int, uid: int = Depends(current_user_id)):
+    """Фото вопроса теста — только для владельца теста."""
+    data = svc.question_photo(uid, question_id)
+    if data is None:
+        raise HTTPException(404, "Фото не найдено")
+    return Response(content=data, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=3600"})
 
 
 class AnswerIn(BaseModel):
@@ -350,6 +360,15 @@ async def finish(quiz_id: int, uid: int = Depends(current_user_id)):
 @app.get("/api/game")
 def game(uid: int = Depends(current_user_id)):
     return svc.game_stats(uid)
+
+
+@app.get("/api/images/{token}")
+def question_image(token: str):
+    """Фото вопроса по случайной ссылке без входа: так его открывает Quizizz при импорте файла."""
+    data = svc.photo_by_token(token)
+    if data is None:
+        raise HTTPException(404, "Фото не найдено")
+    return Response(content=data, media_type="image/jpeg", headers={"Cache-Control": "public, max-age=86400"})
 
 
 # ---------- Статика ----------

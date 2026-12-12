@@ -7,7 +7,7 @@ from datetime import date, datetime, timedelta
 from sqlalchemy import or_, select
 
 from . import ai
-from .config import MAX_MATERIAL_CHARS
+from .config import MAX_MATERIAL_CHARS, WEB_APP_URL
 from .db import (Chunk, LoginToken, Material, PlanDay, Question, Quiz, SessionLocal, Subject, Topic, User,
                  VQuestion, Victorina)
 from .ingest import IngestError, _normalize, extract_text, images_text, split_chunks
@@ -313,6 +313,27 @@ def is_pool(kind: str) -> bool:
     return (kind or "").startswith(POOL_KIND)
 DEFAULT_N = {"daily": 10, "extra": 10, "review": 10, "final": 15}
 MIN_N, MAX_N = 3, 100  # больше 20 вопросов ИИ составляет пачками по 20 (1 запрос на пачку)
+PER_TOPIC = 8  # примерно столько разных вопросов разумно составить по одной теме в одном тесте
+
+
+def _own_photo_questions(user_id: int, subject_id: int) -> list[dict]:
+    """Вопросы студента с фото из его викторин по этому предмету (только включённые в викторину)."""
+    with SessionLocal() as s:
+        rows = s.scalars(select(VQuestion).join(Victorina, VQuestion.victorina_id == Victorina.id).where(
+            Victorina.user_id == user_id, Victorina.subject_id == subject_id,
+            VQuestion.image_token.is_not(None), VQuestion.included.is_(True)).order_by(VQuestion.id)).all()
+        return [{"id": q.id, "text": q.text, "options": list(q.options), "correct": q.correct,
+                 "explanation": q.explanation} for q in rows if 2 <= len(q.options) <= 5]
+
+
+def question_photo(user_id: int, question_id: int) -> bytes | None:
+    """Фото вопроса теста (только для владельца теста)."""
+    with SessionLocal() as s:
+        q = s.get(Question, question_id)
+        if not q or q.photo_qid is None or q.quiz.subject.user_id != user_id:
+            return None
+        vq = s.get(VQuestion, q.photo_qid)
+        return vq.image if vq else None
 
 
 def _asked_before(subject_id: int, topic_ids: set[int]) -> list[str]:
@@ -357,17 +378,27 @@ async def create_quiz(user_id: int, subject_id: int, kind: str = "daily", n: int
             avoid = _asked_before(subject_id, {t.id for t in chosen})
         if not chosen:  # плана нет или на сегодня пусто — берём ещё не проверенные темы
             chosen = [t for t in all_topics if t.mastery is None][:3] or all_topics[:3]
+        if len(chosen) * PER_TOPIC < n:
+            # Большой тест: по 2–3 темам дня столько разных вопросов не составить — добавляем
+            # другие темы, сначала не проверенные и слабые
+            rest = sorted((t for t in all_topics if t not in chosen),
+                          key=lambda t: (t.mastery is not None, t.mastery or 0))
+            chosen = chosen + rest[:max(0, -(-n // PER_TOPIC) - len(chosen))]
 
     oral = subj.exam_format == "oral"
     qkind = "open" if oral else "choice"
     chosen_ids = {t.id for t in chosen}
+    # Вопросы студента, присланные на фото, попадают в тесты с вариантами (кроме повторения слабых тем):
+    # их не больше трети теста, выбираются случайно
+    own = [] if oral or kind == "review" else _own_photo_questions(user_id, subject_id)
+    own = random.sample(own, min(len(own), max(1, n // 3))) if own else []
     # Сначала берём готовые вопросы из запаса предмета (сгенерированы раньше «на вырост»)
     with SessionLocal() as s:
         stock = list(s.scalars(select(Question).join(Quiz, Question.quiz_id == Quiz.id).where(
             Quiz.subject_id == subject_id, Quiz.kind == pool_kind(user.lang), Question.kind == qkind,
             Question.topic_id.in_(chosen_ids)).order_by(Question.id)))
-    taken = stock[:n]
-    need = n - len(taken)
+    taken = stock[:n - len(own)]
+    need = n - len(own) - len(taken)
 
     generated = []
     if need > 0:
@@ -386,9 +417,9 @@ async def create_quiz(user_id: int, subject_id: int, kind: str = "daily", n: int
                 generated = await ai.generate_questions(topics_arg, chunks, ask_n, user.lang,
                                                         topic_chunks=topic_chunks, avoid=avoid)
         except ai.AIError as e:
-            if not taken:
+            if not taken and not own:
                 raise UserError(str(e))
-            generated = []  # ИИ недоступен, но в запасе что-то есть — тест будет короче
+            generated = []  # ИИ недоступен, но в запасе или среди фото-вопросов что-то есть — тест будет короче
 
     def new_question(q, quiz_id: int) -> Question:
         if oral:
@@ -401,7 +432,11 @@ async def create_quiz(user_id: int, subject_id: int, kind: str = "daily", n: int
         quiz = Quiz(subject_id=subject_id, kind=kind)
         s.add(quiz)
         s.flush()
-        rows = [s.get(Question, q.id) for q in taken] + [new_question(q, quiz.id) for q in generated[:need]]
+        own_rows = [Question(quiz_id=quiz.id, position=0, topic_id=0, text=q["text"], options=q["options"],
+                             correct=q["correct"], explanation=q["explanation"], kind="choice", photo_qid=q["id"])
+                    for q in own]
+        rows = own_rows + [s.get(Question, q.id) for q in taken] + [new_question(q, quiz.id)
+                                                                    for q in generated[:need]]
         random.shuffle(rows)
         for i, row in enumerate(rows):
             row.quiz_id, row.position = quiz.id, i
@@ -479,25 +514,29 @@ async def answer_open(user_id: int, question_id: int, text: str, replace: bool =
 
 
 async def grade_pending(user_id: int, quiz_id: int) -> int:
-    """Проверяет ИИ все ещё не оценённые открытые ответы теста одним запросом. Возвращает их число."""
+    """Проверяет ИИ все ещё не оценённые открытые ответы теста (1 запрос на 20 ответов). Возвращает их число."""
     quiz = get_quiz(user_id, quiz_id)
     pending = [q for q in quiz.questions if q.kind == "open" and q.user_text is not None and q.score is None]
     if not pending or quiz.finished_at:
         return 0
     user = get_user(user_id)
-    items = [{"question": q.text, "reference": q.explanation, "answer": q.user_text,
-              "lecture": chunk_text(q.source_chunk_id) if q.source_chunk_id else ""} for q in pending]
-    try:
-        grades = await ai.grade_open_answers(items, user.lang)
-    except ai.AIError as e:
-        raise UserError(f"{e} Ответы сохранены — нажмите «Завершить» ещё раз чуть позже.")
-    with SessionLocal() as s:
-        for q, g in zip(pending, grades):
-            row = s.get(Question, q.id)
-            if row.score is None:
-                row.score = round(g.score / 100, 3)
-                row.feedback = g.feedback
-        s.commit()
+    # Пачками по ai.BATCH; оценки каждой пачки сохраняются сразу — если лимит ИИ кончится посреди
+    # большого теста, при повторном «Завершить» проверяются только оставшиеся ответы.
+    for k in range(0, len(pending), ai.BATCH):
+        part = pending[k:k + ai.BATCH]
+        items = [{"question": q.text, "reference": q.explanation, "answer": q.user_text,
+                  "lecture": chunk_text(q.source_chunk_id) if q.source_chunk_id else ""} for q in part]
+        try:
+            grades = await ai.grade_open_answers(items, user.lang)
+        except ai.AIError as e:
+            raise UserError(f"{e} Ответы сохранены — нажмите «Завершить» ещё раз чуть позже.")
+        with SessionLocal() as s:
+            for q, g in zip(part, grades):
+                row = s.get(Question, q.id)
+                if row.score is None:
+                    row.score = round(g.score / 100, 3)
+                    row.feedback = g.feedback
+            s.commit()
     return len(pending)
 
 
@@ -547,7 +586,7 @@ def finish_quiz(user_id: int, quiz_id: int) -> dict:
             day = s.scalar(select(PlanDay).where(PlanDay.subject_id == quiz.subject_id, PlanDay.day == today))
             if day and answered and quiz.kind in ("daily", "final"):
                 day.done = True
-            weak_ids = [tid for tid, m in per_topic.items() if sum(m) / len(m) < WEAK]
+            weak_ids = [tid for tid, m in per_topic.items() if tid and sum(m) / len(m) < WEAK]
             if weak_ids:
                 nxt = s.scalar(select(PlanDay).where(PlanDay.subject_id == quiz.subject_id, PlanDay.day > today)
                                .order_by(PlanDay.day).limit(1))
@@ -564,7 +603,7 @@ def finish_quiz(user_id: int, quiz_id: int) -> dict:
             "total": len(answered),
             "topics": [{"id": tid, "title": topics[tid].title if tid in topics else "?",
                         "correct": _num(sum(m)), "total": len(m), "weak": sum(m) / len(m) < WEAK}
-                       for tid, m in per_topic.items()],
+                       for tid, m in per_topic.items() if tid],  # topic_id 0 — вопросы студента, без темы
         }
 
 
@@ -793,8 +832,37 @@ async def generate_victorina(user_id: int, victorina_id: int, topic_ids: list[in
          "topic_title": titles.get(q.topic_id, ""), "source": "ai"} for q in generated])
 
 
-async def import_questions(user_id: int, victorina_id: int, text: str) -> int:
-    """Готовые вопросы пользователя (любой формат) → вопросы викторины."""
+def _compact_photo(data: bytes) -> bytes:
+    """Фото вопроса → JPEG до 1280 px: в базе и в Telegram не нужны полноразмерные снимки с телефона."""
+    import io
+    from PIL import Image, ImageOps
+    try:
+        img = ImageOps.exif_transpose(Image.open(io.BytesIO(data))).convert("RGB")
+    except Exception:
+        return data  # не открылось как картинка — сохраняем как есть
+    img.thumbnail((1280, 1280))
+    out = io.BytesIO()
+    img.save(out, format="JPEG", quality=85)
+    return out.getvalue()
+
+
+def _question_photo(page: int, photos: list[bytes] | None) -> dict:
+    """Поля фото для вопроса. Фото одно → оно у всех вопросов; фото несколько → страница из текста (1-based)."""
+    if not photos:
+        return {}
+    if len(photos) == 1:
+        idx = 0
+    elif 1 <= page <= len(photos):
+        idx = page - 1
+    else:
+        return {}  # не поняли, с какой страницы вопрос — лучше без фото, чем с чужим
+    return {"image": _compact_photo(photos[idx]), "image_token": secrets.token_urlsafe(18)}
+
+
+async def import_questions(user_id: int, victorina_id: int, text: str,
+                           photos: list[bytes] | None = None) -> int:
+    """Готовые вопросы пользователя (любой формат) → вопросы викторины.
+    photos — фото, с которых распознан текст: вопрос сохраняет своё фото (если его удалось привязать)."""
     get_victorina(user_id, victorina_id)
     if len(text.strip()) < 10:
         raise UserError("Не нашёл вопросов в сообщении.")
@@ -807,7 +875,30 @@ async def import_questions(user_id: int, victorina_id: int, text: str) -> int:
                         "или строкой «Ответ: B» — пример есть в подсказке /import.")
     return _append_vquestions(victorina_id, [
         {"text": q.question, "options": q.options[:5], "correct": q.correct_index,
-         "explanation": q.explanation, "source": "user"} for q in parsed])
+         "explanation": q.explanation, "source": "user", **_question_photo(q.page, photos)} for q in parsed])
+
+
+def vquestion_photo(user_id: int, question_id: int) -> bytes | None:
+    """Фото вопроса викторины (только для владельца викторины)."""
+    with SessionLocal() as s:
+        q = s.get(VQuestion, question_id)
+        if not q or q.victorina.user_id != user_id:
+            return None
+        return q.image
+
+
+def photo_by_token(token: str) -> bytes | None:
+    """Фото по публичной ссылке. Токен случайный и длинный, поэтому угадать ссылку нельзя."""
+    if not token or len(token) > 64:
+        return None
+    with SessionLocal() as s:
+        q = s.scalar(select(VQuestion).where(VQuestion.image_token == token))
+        return q.image if q else None
+
+
+def photo_url(token: str | None) -> str:
+    """Публичная ссылка на фото для столбца Image Link в файле Quizizz (пусто, если фото нет)."""
+    return f"{WEB_APP_URL}/api/images/{token}" if token else ""
 
 
 async def text_from_images(images: list[tuple[bytes, str]], progress=None) -> str:
@@ -884,7 +975,8 @@ def export_quizizz(user_id: int, victorina_id: int) -> tuple[str, bytes, int]:
     ws.append(QUIZIZZ_HEADERS)
     for q in included:
         opts = (list(q.options) + [""] * 5)[:5]
-        ws.append([q.text, "Multiple Choice", *opts, str(q.correct + 1), q.time_sec, "", q.explanation])
+        ws.append([q.text, "Multiple Choice", *opts, str(q.correct + 1), q.time_sec, photo_url(q.image_token),
+                   q.explanation])
     for cell in ws[1]:
         cell.font = Font(bold=True)
     widths = [60, 16, 28, 28, 28, 28, 28, 15, 15, 14, 50]

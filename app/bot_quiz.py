@@ -154,11 +154,15 @@ async def show_victorina(msg: Message, user, victorina_id: int):
     inc = sum(q.included for q in v.questions)
     # Полный текст вопросов с правильными ответами — частями, чтобы не превысить лимит Telegram.
     blocks, cur = [], t("vic_list", user.lang, title=esc(v.title), total=len(v.questions), inc=inc)
+    with_photo = []  # (номер, вопрос) — вопросы, к которым студент прислал фото
     for i, q in enumerate(v.questions, 1):
         mark = "✅" if q.included else "⬜"
         src = " ✍️" if q.source == "user" else ""
+        pic = " 🖼" if q.image_token else ""
+        if q.image_token:
+            with_photo.append((i, q))
         opts = "\n".join(("   ✔ " if j == q.correct else "   · ") + esc(o) for j, o in enumerate(q.options))
-        block = f"\n\n{mark} <b>{i}.</b>{src} {esc(q.text)}\n{opts}"
+        block = f"\n\n{mark} <b>{i}.</b>{src}{pic} {esc(q.text)}\n{opts}"
         if len(cur) + len(block) > 3800:
             blocks.append(cur)
             cur = ""
@@ -166,6 +170,12 @@ async def show_victorina(msg: Message, user, victorina_id: int):
     blocks.append(cur)
     for b in blocks:
         await msg.answer(b)
+    # Фото вопросов отдельными сообщениями: подпись — номер и текст вопроса (лимит подписи Telegram — 1024 символа)
+    for i, q in with_photo:
+        data = svc.vquestion_photo(user.id, q.id)
+        if data:
+            await msg.answer_photo(BufferedInputFile(data, filename=f"question_{i}.jpg"),
+                                   caption=f"<b>{i}.</b> {esc(q.text[:900])}")
     note = t("vic_buttons", user.lang)
     if len(v.questions) > MAX_BUTTONS:
         note += "\n" + t("vic_too_many", user.lang, n=MAX_BUTTONS)
@@ -279,6 +289,7 @@ async def process_import(msgs: list[Message], state: FSMContext, bot: Bot, vid: 
     status = await msg.answer(t("imp_reading", user.lang))
     await bot.send_chat_action(msg.chat.id, ChatAction.TYPING)
     progress = progress_updater(status, user.lang, t("imp_questions", user.lang))
+    photos: list[bytes] | None = None  # фото из сообщения: вопросы на них сохранят свою картинку
     try:
         if msg.document:
             if (msg.document.file_size or 0) > 20 * 1024 * 1024:
@@ -286,12 +297,14 @@ async def process_import(msgs: list[Message], state: FSMContext, bot: Bot, vid: 
             buf = await bot.download(msg.document.file_id, timeout=120)
             text = await svc.text_from_upload(msg.document.file_name or "file.txt", buf.read(), progress)
         elif msg.photo:
-            text = await svc.text_from_images(await download_photos(bot, msgs), progress)
+            downloaded = await download_photos(bot, msgs)
+            photos = [data for data, _ in downloaded]
+            text = await svc.text_from_images(downloaded, progress)
         else:
             text = msg.text
         if progress:
             await progress("распознаю вопросы и ответы")
-        n = await svc.import_questions(user.id, vid, text)
+        n = await svc.import_questions(user.id, vid, text, photos)
     except svc.UserError as e:
         await status.edit_text(t("error", user.lang, msg=esc(str(e))))
         return  # остаёмся в режиме импорта — можно прислать исправленный текст

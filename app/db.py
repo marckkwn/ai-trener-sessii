@@ -2,7 +2,7 @@
 from datetime import date, datetime
 
 from sqlalchemy import (
-    JSON, BigInteger, Boolean, Date, DateTime, Float, ForeignKey, Integer, String, Text,
+    JSON, BigInteger, Boolean, Date, DateTime, Float, ForeignKey, Integer, LargeBinary, String, Text,
     create_engine, event,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship, sessionmaker
@@ -142,7 +142,13 @@ class Question(Base):
     user_text: Mapped[str | None] = mapped_column(Text, nullable=True)   # ответ студента (текст или расшифровка голоса)
     score: Mapped[float | None] = mapped_column(Float, nullable=True)    # оценка ИИ открытого ответа, 0..1
     feedback: Mapped[str] = mapped_column(Text, default="")              # комментарий ИИ к открытому ответу
+    # Вопрос из викторины студента, присланный на фото: id вопроса викторины, где лежит фото (у вопросов ИИ — нет)
+    photo_qid: Mapped[int | None] = mapped_column(Integer, nullable=True)
     quiz: Mapped[Quiz] = relationship(back_populates="questions")
+
+    @property
+    def has_photo(self) -> bool:
+        return self.photo_qid is not None
 
     @property
     def answered(self) -> bool:
@@ -182,6 +188,10 @@ class VQuestion(Base):
     source: Mapped[str] = mapped_column(String(10), default="ai")  # ai | user
     included: Mapped[bool] = mapped_column(Boolean, default=True)
     time_sec: Mapped[int] = mapped_column(Integer, default=30)
+    # Фото, на котором студент прислал вопрос (сжатый JPEG). Грузится отдельно, только когда нужно.
+    image: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True, deferred=True)
+    # Случайный токен для публичной ссылки на фото (её берёт Quizizz из столбца Image Link)
+    image_token: Mapped[str | None] = mapped_column(String(64), nullable=True)
     victorina: Mapped[Victorina] = relationship(back_populates="questions")
 
 
