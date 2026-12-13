@@ -289,8 +289,7 @@ async def process_import(msgs: list[Message], state: FSMContext, bot: Bot, vid: 
     status = await msg.answer(t("imp_reading", user.lang))
     await bot.send_chat_action(msg.chat.id, ChatAction.TYPING)
     progress = progress_updater(status, user.lang, t("imp_questions", user.lang))
-    photos: list[bytes] | None = None  # фото из сообщения: вопросы на них сохранят свою картинку
-    strict = False  # картинки из документа: только по метке в тексте вопроса
+    photos: list[bytes] | None = None  # фото и картинки из документа: вопрос получает фото по метке в тексте
     try:
         if msg.document:
             if (msg.document.file_size or 0) > 20 * 1024 * 1024:
@@ -299,7 +298,7 @@ async def process_import(msgs: list[Message], state: FSMContext, bot: Bot, vid: 
             text, doc_images = await svc.text_and_images_from_upload(msg.document.file_name or "file.txt",
                                                                      buf.read(), progress)
             if doc_images:
-                photos, strict = doc_images, True
+                photos = doc_images
         elif msg.photo:
             downloaded = await download_photos(bot, msgs)
             photos = [data for data, _ in downloaded]
@@ -308,7 +307,7 @@ async def process_import(msgs: list[Message], state: FSMContext, bot: Bot, vid: 
             text = msg.text
         if progress:
             await progress("распознаю вопросы и ответы")
-        n = await svc.import_questions(user.id, vid, text, photos, strict)
+        n = await svc.import_questions(user.id, vid, text, photos)
     except svc.UserError as e:
         await status.edit_text(t("error", user.lang, msg=esc(str(e))))
         return  # остаёмся в режиме импорта — можно прислать исправленный текст

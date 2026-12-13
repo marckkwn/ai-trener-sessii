@@ -846,25 +846,19 @@ def _compact_photo(data: bytes) -> bytes:
     return out.getvalue()
 
 
-def _question_photo(page: int, photos: list[bytes] | None, strict: bool = False) -> dict:
-    """Поля фото для вопроса. Фото одно → оно у всех вопросов; фото несколько → страница из текста (1-based).
-    strict=True (картинки из документа): фото только по номеру из метки, без «одно фото на всех»."""
-    if not photos:
+def _question_photo(page: int, photos: list[bytes] | None) -> dict:
+    """Фото прикрепляется только к вопросу, которому оно привязано: номер картинки или страницы N (1-based)
+    из метки в тексте. Вопрос без метки (page=0) или с неверным номером — без фото."""
+    if not photos or not 1 <= page <= len(photos):
         return {}
-    if len(photos) == 1 and not strict:
-        idx = 0
-    elif 1 <= page <= len(photos):
-        idx = page - 1
-    else:
-        return {}  # не поняли, с какой страницы вопрос — лучше без фото, чем с чужим
-    return {"image": _compact_photo(photos[idx]), "image_token": secrets.token_urlsafe(18)}
+    return {"image": _compact_photo(photos[page - 1]), "image_token": secrets.token_urlsafe(18)}
 
 
 async def import_questions(user_id: int, victorina_id: int, text: str,
-                           photos: list[bytes] | None = None, strict: bool = False) -> int:
+                           photos: list[bytes] | None = None) -> int:
     """Готовые вопросы пользователя (любой формат) → вопросы викторины.
-    photos — фото (или картинки из документа), с которых распознан текст: вопрос сохраняет своё фото,
-    если его удалось привязать. strict — см. _question_photo."""
+    photos — фото (или картинки из документа), с которых распознан текст: вопрос получает фото,
+    только если к нему привязана метка картинки (см. _question_photo)."""
     get_victorina(user_id, victorina_id)
     if len(text.strip()) < 10:
         raise UserError("Не нашёл вопросов в сообщении.")
@@ -877,7 +871,7 @@ async def import_questions(user_id: int, victorina_id: int, text: str,
                         "или строкой «Ответ: B» — пример есть в подсказке /import.")
     return _append_vquestions(victorina_id, [
         {"text": q.question, "options": q.options[:5], "correct": q.correct_index,
-         "explanation": q.explanation, "source": "user", **_question_photo(q.page, photos, strict)} for q in parsed])
+         "explanation": q.explanation, "source": "user", **_question_photo(q.page, photos)} for q in parsed])
 
 
 def vquestion_photo(user_id: int, question_id: int) -> bytes | None:
