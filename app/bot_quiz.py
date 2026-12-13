@@ -185,13 +185,13 @@ async def show_victorina(msg: Message, user, victorina_id: int):
 @router.callback_query(F.data.startswith("vq:"))
 async def cb_toggle_question(cb: CallbackQuery):
     user = _user(cb)
+    await cb.answer()  # отвечаем Telegram сразу: иначе запрос устареет, пока идёт работа с базой
     try:
         vid = svc.toggle_vquestion(user.id, int(cb.data.split(":")[1]))
         v = svc.get_victorina(user.id, vid)
     except svc.UserError as e:
-        await cb.answer(str(e), show_alert=True)
+        await cb.message.answer(str(e))
         return
-    await cb.answer()
     await cb.message.edit_reply_markup(reply_markup=questions_keyboard(v, user.lang))
 
 
@@ -199,13 +199,13 @@ async def cb_toggle_question(cb: CallbackQuery):
 async def cb_all(cb: CallbackQuery):
     user = _user(cb)
     _, vid, on = cb.data.split(":")
+    await cb.answer()  # отвечаем Telegram сразу: иначе запрос устареет, пока идёт работа с базой
     try:
         svc.set_all_vquestions(user.id, int(vid), on == "1")
         v = svc.get_victorina(user.id, int(vid))
     except svc.UserError as e:
-        await cb.answer(str(e), show_alert=True)
+        await cb.message.answer(str(e))
         return
-    await cb.answer()
     try:
         await cb.message.edit_reply_markup(reply_markup=questions_keyboard(v, user.lang))
     except Exception:
@@ -222,13 +222,13 @@ async def cb_more(cb: CallbackQuery, state: FSMContext):
 @router.callback_query(F.data.startswith("vexp:"))
 async def cb_export(cb: CallbackQuery):
     user = _user(cb)
+    await cb.answer()  # сначала ответ Telegram: сборка файла может идти дольше, чем живёт запрос
     try:
         filename, data, n = svc.export_quizizz(user.id, int(cb.data.split(":")[1]))
         v = svc.get_victorina(user.id, int(cb.data.split(":")[1]))
     except svc.UserError as e:
-        await cb.answer(str(e), show_alert=True)
+        await cb.message.answer(str(e))
         return
-    await cb.answer()
     await cb.message.answer_document(BufferedInputFile(data, filename=filename),
                                      caption=t("export_caption", user.lang, title=esc(v.title), n=n))
 
