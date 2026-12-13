@@ -117,7 +117,11 @@ async def generate_with_count(msg: Message, user, state: FSMContext, bot: Bot, n
     if not data.get("sel"):
         await msg.answer(t("vic_pick_one", user.lang))
         return
-    subj = svc.get_subject(user.id, data["subject_id"])
+    try:
+        subj = svc.get_subject(user.id, data["subject_id"])
+    except svc.UserError as e:  # предмет удалили, пока выбирали темы
+        await msg.answer(t("error", user.lang, msg=esc(str(e))))
+        return
     vid = data.get("victorina_id") or svc.create_victorina(
         user.id, f"{subj.title} — {date.today():%d.%m.%Y}", subject_id=subj.id).id
     status = await msg.answer(t("vic_generating", user.lang, n=n))

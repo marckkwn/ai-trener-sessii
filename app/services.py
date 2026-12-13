@@ -10,7 +10,8 @@ from . import ai
 from .config import MAX_MATERIAL_CHARS, WEB_APP_URL
 from .db import (Chunk, LoginToken, Material, PlanDay, Question, Quiz, SessionLocal, Subject, Topic, User,
                  VQuestion, Victorina)
-from .ingest import IngestError, _normalize, extract_text, extract_with_images, images_text, split_chunks
+from .ingest import IngestError, _normalize, decode_text, extract_text, extract_with_images, images_text, split_chunks
+from .quiz_parse import strip_option_letter
 
 WEAK = 0.7          # ниже этого доля верных ответов — тема слабая
 MASTERED = 0.85     # выше — тема выучена, в новый план её не ставим
@@ -41,6 +42,14 @@ LANGS = ("ru", "kk", "en")
 def get_user(user_id: int) -> User | None:
     with SessionLocal() as s:
         return s.get(User, user_id)
+
+
+def end_web_sessions(user_id: int) -> None:
+    """Выход из сайта: все cookie, выданные этому пользователю раньше, перестают действовать."""
+    with SessionLocal() as s:
+        user = s.get(User, user_id)
+        user.session_version = (user.session_version or 0) + 1
+        s.commit()
 
 
 def set_lang(user_id: int, lang: str) -> None:
@@ -142,6 +151,9 @@ def current_subject(user_id: int) -> Subject | None:
 def delete_subject(user_id: int, subject_id: int) -> None:
     get_subject(user_id, subject_id)
     with SessionLocal() as s:
+        # викторины предмета остаются (вопросы не теряются), но без привязки к удалённому предмету
+        for v in s.scalars(select(Victorina).where(Victorina.subject_id == subject_id)):
+            v.subject_id = None
         s.delete(s.get(Subject, subject_id))
         user = s.get(User, user_id)
         if user.current_subject_id == subject_id:
@@ -200,7 +212,10 @@ async def add_material(user_id: int, subject_id: int, filename: str, data: bytes
         s.add_all(new_topics)
         s.commit()
     if has_plan(subject_id):
-        build_plan(user_id, subject_id)
+        try:
+            build_plan(user_id, subject_id)
+        except UserError:
+            pass  # материал и темы уже сохранены; например, экзамен уже прошёл — план просто не меняется
     return new_topics
 
 
@@ -248,14 +263,13 @@ def build_plan(user_id: int, subject_id: int) -> list[PlanDay]:
     dates = [today + timedelta(days=i) for i in range(study_days)]
     final_day = subj.exam_date - timedelta(days=1) if days_left >= 2 else None
 
+    # Вся сложность тем — это шкала от 0 до total. Тема попадает в тот день, на который приходится середина её
+    # отрезка шкалы: так трудные темы занимают больше места, а дни распределяются равномерно.
     total = sum(t.difficulty for t in topics)
-    per_day = total / len(dates)
     buckets: list[list[int]] = [[] for _ in dates]
-    acc, day_i = 0.0, 0
+    acc = 0
     for t in topics:
-        if acc >= per_day * (day_i + 1) - 1e-9 and day_i < len(dates) - 1:
-            day_i += 1
-        buckets[day_i].append(t.id)
+        buckets[min(len(dates) - 1, int((acc + t.difficulty / 2) * len(dates) / total))].append(t.id)
         acc += t.difficulty
 
     weak = [t.id for t in topics if t.mastery is not None and t.mastery < WEAK]
@@ -263,9 +277,11 @@ def build_plan(user_id: int, subject_id: int) -> list[PlanDay]:
         for d in s.scalars(select(PlanDay).where(PlanDay.subject_id == subject_id, PlanDay.day >= today)):
             s.delete(d)
         days = []
-        for i, (d, ids) in enumerate(zip(dates, buckets)):
+        for d, ids in zip(dates, buckets):
+            if not ids:
+                continue  # пустых дней в плане не бывает: если тем меньше, чем дней, лишние дни просто не создаются
             days.append(PlanDay(subject_id=subject_id, day=d, kind="study", topic_ids=ids,
-                                review_topic_ids=weak if i == 0 else []))
+                                review_topic_ids=weak if not days else []))
         if final_day:
             days.append(PlanDay(subject_id=subject_id, day=final_day, kind="final", topic_ids=[]))
         s.add_all(days)
@@ -870,7 +886,7 @@ async def import_questions(user_id: int, victorina_id: int, text: str,
         raise UserError("Не удалось распознать вопросы. Отметьте правильный вариант звёздочкой (*) "
                         "или строкой «Ответ: B» — пример есть в подсказке /import.")
     return _append_vquestions(victorina_id, [
-        {"text": q.question, "options": q.options[:5], "correct": q.correct_index,
+        {"text": q.question, "options": [strip_option_letter(o) for o in q.options[:5]], "correct": q.correct_index,
          "explanation": q.explanation, "source": "user", **_question_photo(q.page, photos)} for q in parsed])
 
 
@@ -935,7 +951,7 @@ async def text_from_upload(filename: str, data: bytes, progress=None) -> str:
                     rows.append(" | ".join(cells))
         return "Таблица (столбцы разделены «|»):\n" + "\n".join(rows)
     if ext == "csv":
-        return "Таблица CSV:\n" + data.decode("utf-8-sig", errors="replace")
+        return "Таблица CSV:\n" + decode_text(data)
     try:
         return await extract_text(filename, data, progress)
     except (IngestError, ai.AIError) as e:

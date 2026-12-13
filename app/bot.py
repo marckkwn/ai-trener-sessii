@@ -2,15 +2,17 @@
 import asyncio
 import html
 import logging
+import time
 from datetime import date, datetime
+from typing import Any, Awaitable, Callable
 
-from aiogram import Bot, Dispatcher, F, Router
+from aiogram import BaseMiddleware, Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ChatAction, ParseMode
 from aiogram.filters import Command, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import BufferedInputFile, CallbackQuery, InlineKeyboardButton, Message, WebAppInfo
+from aiogram.types import BufferedInputFile, CallbackQuery, InlineKeyboardButton, Message, TelegramObject, WebAppInfo
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 from . import services as svc
@@ -38,6 +40,23 @@ class EditSubject(StatesGroup):
 class OpenAnswer(StatesGroup):
     """Ждём ответ на открытый вопрос устного зачёта — текстом или голосовым."""
     wait = State()
+
+
+# Через сколько секунд без ответа вопрос устного зачёта считается брошенным (текст не запишется как ответ)
+OPEN_ANSWER_TTL = 2 * 3600
+
+
+class ClearWaitingOnCommand(BaseMiddleware):
+    """Любая команда (/plan, /test…) отменяет ожидание ответа или ввода, начатое раньше.
+    Иначе обычный текст после команды мог бы сохраниться как ответ на старый вопрос или как новое название."""
+
+    async def __call__(self, handler: Callable[[TelegramObject, dict[str, Any]], Awaitable[Any]],
+                       event: TelegramObject, data: dict[str, Any]) -> Any:
+        text = getattr(event, "text", None) or ""
+        state: FSMContext | None = data.get("state")
+        if state and text.startswith("/") and not text.startswith("/cancel") and await state.get_state():
+            await state.clear()
+        return await handler(event, data)
 
 
 def _user(obj: Message | CallbackQuery):
@@ -630,7 +649,7 @@ async def send_question(msg: Message, user, quiz, index: int, state: FSMContext)
     head = t("question", user.lang, i=index + 1, n=len(quiz.questions), text=esc(q.text))
     if q.kind == "open":
         await state.set_state(OpenAnswer.wait)
-        await state.update_data(open_qid=q.id)
+        await state.update_data(open_qid=q.id, open_at=time.time())
         await msg.answer(head + "\n\n" + t("open_hint", user.lang))
         return
     if q.has_photo:  # вопрос студента с фото: картинка идёт перед текстом вопроса
@@ -764,6 +783,11 @@ async def on_open_answer(msg: Message, state: FSMContext, bot: Bot):
     qid = data.get("open_qid")
     if not qid:
         await state.clear()
+        return
+    if time.time() - data.get("open_at", 0) > OPEN_ANSWER_TTL:
+        # вопрос давно задан, а студент уже ушёл: не записываем текст как ответ
+        await state.clear()
+        await msg.answer(t("open_stale", user.lang))
         return
     # После голосового студент проверяет расшифровку: новое голосовое или текст заменяют ответ
     checking = data.get("voice_check") == qid
@@ -937,6 +961,7 @@ def create_bot(token: str) -> tuple[Bot, Dispatcher]:
     bot = Bot(token=token, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     from .bot_quiz import router as quiz_router
     dp = Dispatcher()
+    dp.message.middleware(ClearWaitingOnCommand())
     dp.include_router(quiz_router)  # первым: его состояния (импорт вопросов) важнее общих обработчиков
     dp.include_router(router)
     return bot, dp

@@ -21,6 +21,7 @@ import time
 
 from .config import (AI_PROVIDER, ANTHROPIC_API_KEY, CLAUDE_MODEL, GEMINI_API_KEY, GEMINI_FALLBACK_MODELS,
                      GEMINI_MODEL, GROQ_API_KEY, GROQ_MODEL, GROQ_STT_MODEL)
+from .quiz_parse import strip_option_letter
 
 log = logging.getLogger(__name__)
 
@@ -416,7 +417,7 @@ async def parse_questions(text: str) -> list:
         if simple:
             return clean(simple)
         raise
-    parsed = [ParsedQuestion(q.question.strip(), [o.strip() for o in q.options], q.correct_index, q.explanation,
+    parsed = [ParsedQuestion(q.question.strip(), [strip_option_letter(o) for o in q.options], q.correct_index, q.explanation,
                              page=max(0, q.page))
               for q in result.questions
               if 2 <= len(q.options) <= 5 and 0 <= q.correct_index < len(q.options) and q.question.strip()]
@@ -461,7 +462,9 @@ def _mock_questions(topics: list[dict], chunks: dict[int, str], n: int,
         sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", chunks[cid]) if len(s.split()) >= 5]
         sent = sentences[k % len(sentences)] if sentences else chunks[cid][:200]
         candidates = re.findall(r"[A-Za-zА-Яа-яЁёӘәҒғҚқҢңӨөҰұҮүҺһІі]{6,}", sent)
-        answer = candidates[k % len(candidates)] if candidates else (words[0] if words else "ответ")
+        # второй круг по тем же предложениям спрашивает о другом слове, а не повторяет тот же вопрос
+        round_no = k // len(sentences) if sentences else 0
+        answer = candidates[(k + round_no) % len(candidates)] if candidates else (words[0] if words else "ответ")
         wrong = [w for w in words if w.lower() != answer.lower()]
         rnd.shuffle(wrong)
         options = (wrong[:3] + ["вариант"] * 3)[:3] + [answer]
@@ -496,6 +499,7 @@ async def _generate_questions_once(topics: list[dict], chunks: dict[int, str], n
     topic_ids = {t["id"] for t in topics}
     good = []
     for q in result.questions:
+        q.options = [strip_option_letter(o) for o in q.options]  # буквы у вариантов ставит бот сам
         if (len(q.options) == 4 and 0 <= q.correct_index < 4 and q.topic_id in topic_ids
                 and q.question.strip()):
             if q.source_chunk_id not in chunks:

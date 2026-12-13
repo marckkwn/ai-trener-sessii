@@ -22,6 +22,22 @@ NEW_Q_RE = re.compile(r"^\s*(?:вопрос|сұрақ)\s*\d+", re.I)  # «Во�
 MARK_IMG_RE = re.compile(r"\[картинка\s*(\d+)\]", re.I)  # метка картинки из DOCX: номер картинки в документе
 MARK_RE = re.compile(r"\s*(?:\*|\(\+\)|\+|✅|✔|\(верно\)|\(правильно\)|\(дұрыс\))\s*$", re.I)
 LETTERS = {c: i for i, c in enumerate("abcde")} | {c: i for i, c in enumerate("абвгд")}
+# Буква варианта в начале текста: «A) …», «B. …», «в: …» — бот сам ставит буквы, поэтому её убираем
+# Латиница и кириллица (А–Д, а также «С» и «Е», которые часто набирают вместо латинских C и E)
+OPTION_LETTER_RE = re.compile(r"^\s*([A-Ea-eА-Да-дЕСсе])\s*([\)\.:])\s*(.*?)\s*$", re.DOTALL)
+# «В. И. Ленин»: после точки одна заглавная буква с точкой — это инициалы, а не буква варианта
+INITIALS_RE = re.compile(r"^[A-ZА-ЯЁ]\.")
+
+
+def strip_option_letter(text: str) -> str:
+    """«A) Алматы» → «Алматы». Текст без буквы (и инициалы вроде «В. И. Ленин») не меняется."""
+    text = (text or "").strip()
+    m = OPTION_LETTER_RE.match(text)
+    if not m or not m.group(3):
+        return text
+    if m.group(2) == "." and INITIALS_RE.match(m.group(3)):
+        return text
+    return m.group(3)
 
 
 @dataclass

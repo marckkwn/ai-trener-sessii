@@ -230,6 +230,8 @@ TEXTS = {
                         "kk": "Пәнді ашу үшін басыңыз: таңдау, атауын не күнін өзгерту немесе жою."},
     "unknown": {"ru": "Отправьте файл с лекцией или выберите команду. /start — помощь.",
                 "kk": "Дәріс файлын жіберіңіз немесе команданы таңдаңыз. /start — көмек."},
+    "open_stale": {"ru": "Вопрос устного зачёта из прошлого теста сброшен, чтобы ваше сообщение не записалось как ответ по ошибке. Чтобы ответить, начните тест заново: /test.",
+                   "kk": "Бұрынғы ауызша сұрақ жойылды, хабарыңыз қате жауап болып жазылмасын деп. Жауап беру үшін тестті қайта бастаңыз: /test."},
 }
 
 
@@ -383,6 +385,7 @@ EN = {
     "deleted": "🗑 Subject “{title}” deleted.",
     "subjects_manage": "Tap a subject to open it: select, rename, change the date or delete it.",
     "unknown": "Send a lecture file or pick a command. /start — help.",
+    "open_stale": "The oral-exam question from an earlier test was cleared, so your message isn't saved as an answer by mistake. To answer, start the test again with /test.",
 }
 for _key, _text in EN.items():
     TEXTS[_key]["en"] = _text

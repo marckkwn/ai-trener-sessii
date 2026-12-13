@@ -40,6 +40,8 @@ class User(Base):
     name: Mapped[str] = mapped_column(String(200), default="")
     lang: Mapped[str] = mapped_column(String(2), default="ru")  # ru | kk | en
     current_subject_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # Меняется при выходе из сайта: старые cookie этого пользователя перестают действовать
+    session_version: Mapped[int] = mapped_column(Integer, default=0)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
     subjects: Mapped[list["Subject"]] = relationship(back_populates="user", cascade="all, delete-orphan")
 
@@ -225,6 +227,26 @@ def _add_missing_columns() -> None:
                 conn.execute(text(sql))
 
 
+def _strip_option_letters() -> None:
+    """Вопросы, сохранённые раньше, могли получить букву в тексте варианта («A) Алматы»), а бот сам ставит буквы.
+    Убираем её один раз; повторный запуск ничего не меняет."""
+    from sqlalchemy import select, update
+    from .quiz_parse import strip_option_letter
+    with SessionLocal() as s:
+        for model in (VQuestion, Question):
+            fixed = []
+            for row_id, options in s.execute(select(model.id, model.options)).all():
+                if not isinstance(options, list):
+                    continue
+                cleaned = [strip_option_letter(o) if isinstance(o, str) else o for o in options]
+                if cleaned != options:
+                    fixed.append((row_id, cleaned))
+            for row_id, cleaned in fixed:
+                s.execute(update(model).where(model.id == row_id).values(options=cleaned))
+        s.commit()
+
+
 def init_db() -> None:
     Base.metadata.create_all(engine)
     _add_missing_columns()
+    _strip_option_letters()

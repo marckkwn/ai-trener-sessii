@@ -26,6 +26,16 @@ class IngestError(Exception):
     pass
 
 
+def decode_text(data: bytes) -> str:
+    """Текст из файла: UTF-8 (с меткой BOM или без), иначе Windows-1251 — так сохраняют txt и csv в русском Windows."""
+    for encoding in ("utf-8-sig", "cp1251"):
+        try:
+            return data.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+    return data.decode("utf-8", errors="replace")
+
+
 def _is_picture(block: dict) -> bool:
     return block["type"] == 1 and block["width"] >= PIC_MIN_PX and block["height"] >= PIC_MIN_PX
 
@@ -205,7 +215,7 @@ async def extract_with_images(filename: str, data: bytes, progress: Progress = N
                 slides.append("\n".join(lines))
             text = "\n\n".join(slides)
         else:
-            text = data.decode("utf-8", errors="replace")
+            text = decode_text(data)
     except Exception:
         raise IngestError("Не удалось прочитать файл. Возможно, он повреждён или защищён паролем.")
     return _normalize(text), []

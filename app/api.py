@@ -30,8 +30,14 @@ def _startup():
 
 # ---------- Сессия ----------
 
-def _sign(user_id: int) -> str:
-    sig = hmac.new(SECRET_KEY.encode(), str(user_id).encode(), hashlib.sha256).hexdigest()
+def _sign(user_id: int, version: int | None = None) -> str:
+    """Cookie входа: «id.подпись». Подпись учитывает версию сессии пользователя (меняется при выходе).
+    Для версии 0 подпись такая же, как раньше, — сохранённые входы продолжают работать."""
+    if version is None:
+        user = svc.get_user(user_id)
+        version = (user.session_version or 0) if user else 0
+    payload = str(user_id) if not version else f"{user_id}:{version}"
+    sig = hmac.new(SECRET_KEY.encode(), payload.encode(), hashlib.sha256).hexdigest()
     return f"{user_id}.{sig}"
 
 
@@ -50,9 +56,10 @@ def _login_response(user_id: int, redirect: bool = True):
 def current_user_id(request: Request) -> int:
     # Cookie или заголовок X-Session (если браузер внутри Telegram не сохраняет cookie)
     raw = request.cookies.get(COOKIE, "") or request.headers.get("X-Session", "")
-    uid, _, sig = raw.partition(".")
-    if uid.isdigit() and hmac.compare_digest(_sign(int(uid)), raw) and svc.get_user(int(uid)):
-        return int(uid)
+    uid, _, _ = raw.partition(".")
+    user = svc.get_user(int(uid)) if uid.isdigit() else None
+    if user and hmac.compare_digest(_sign(user.id, user.session_version or 0), raw):
+        return user.id
     raise HTTPException(401, "Нужно войти")
 
 
@@ -163,7 +170,11 @@ async def login_by_password(data: PasswordAuth):
 
 
 @app.post("/api/logout")
-def logout():
+def logout(request: Request):
+    try:
+        svc.end_web_sessions(current_user_id(request))  # старые входы этого аккаунта перестают работать
+    except HTTPException:
+        pass  # уже не вошли — просто очищаем cookie
     resp = JSONResponse({"ok": True})
     resp.delete_cookie(COOKIE, samesite="none" if HTTPS else "lax", secure=HTTPS)
     return resp
@@ -288,11 +299,22 @@ async def new_quiz(subject_id: int, body: QuizIn, uid: int = Depends(current_use
 @app.get("/api/quizzes/{quiz_id}")
 def quiz_details(quiz_id: int, uid: int = Depends(current_user_id)):
     quiz = svc.get_quiz(uid, quiz_id)
+    done = quiz.finished_at is not None
+
+    def revealed(q) -> bool:
+        # правильный ответ и пояснение показываем только после ответа на вопрос или после завершения теста,
+        # иначе их можно прочитать через API ещё до ответа
+        return done or (q.user_text is not None if q.kind == "open" else q.user_answer is not None)
+
     return {"id": quiz.id, "kind": quiz.kind, "score": quiz.score,
-            "questions": [{"id": q.id, "kind": q.kind, "text": q.text, "options": q.options, "correct": q.correct,
+            "questions": [{"id": q.id, "kind": q.kind, "text": q.text, "options": q.options,
+                           "correct": q.correct if revealed(q) else None,
                            "user_answer": q.user_answer, "user_text": q.user_text, "score": q.score,
-                           "feedback": q.feedback, "explanation": q.explanation, "has_photo": q.has_photo,
-                           "source": svc.chunk_source(q.source_chunk_id)} for q in quiz.questions]}
+                           "feedback": q.feedback,
+                           "explanation": q.explanation if revealed(q) else "",
+                           "has_photo": q.has_photo,
+                           "source": svc.chunk_source(q.source_chunk_id) if revealed(q) else ""}
+                          for q in quiz.questions]}
 
 
 @app.get("/api/questions/{question_id}/image")
