@@ -39,18 +39,21 @@ other = svc.get_or_create_user(tg_id=4243, name="Other")
 TEXT = ("1. Что такое инфляция?\nA) Рост цен *\nB) Снижение цен\n\n"
         "2. Что такое ВВП?\nA) Валовой продукт *\nB) Налог")
 
-# 1. Одно фото: оно становится фото у каждого вопроса, уменьшается до 1280 px
+# 1. Фото прикрепляется только по метке «[картинка N]»: вопрос 1 — с меткой, вопрос 2 — без метки, без фото
+#    (даже если фото одно). Фото уменьшается до 1280 px.
+MARK1 = "[картинка 1]\n" + TEXT
+MARKED = "[картинка 1]\n" + TEXT.split("\n\n")[0] + "\n\n[картинка 2]\n" + TEXT.split("\n\n")[1]
 photo = png((3000, 2000), "red")
 v1 = svc.create_victorina(owner.id, "Фото", subject_id=None)
-n = asyncio.run(svc.import_questions(owner.id, v1.id, TEXT, [photo]))
+n = asyncio.run(svc.import_questions(owner.id, v1.id, MARK1, [photo]))
 assert n == 2, n
-v1 = svc.get_victorina(owner.id, v1.id)
-for q in v1.questions:
-    assert q.image_token, "у вопроса с фото должна быть ссылка"
-    data = svc.vquestion_photo(owner.id, q.id)
-    assert data and Image.open(io.BytesIO(data)).size[0] <= 1280, "фото должно быть уменьшено"
-    assert svc.photo_by_token(q.image_token) == data
-    assert svc.vquestion_photo(other.id, q.id) is None, "чужое фото не отдаём"
+q1, q2 = svc.get_victorina(owner.id, v1.id).questions
+assert q1.image_token, "вопрос с меткой должен получить фото"
+assert q2.image_token is None, "вопрос без метки не получает фото, даже если фото одно"
+data = svc.vquestion_photo(owner.id, q1.id)
+assert data and Image.open(io.BytesIO(data)).size[0] <= 1280, "фото должно быть уменьшено"
+assert svc.photo_by_token(q1.image_token) == data
+assert svc.vquestion_photo(other.id, q1.id) is None, "чужое фото не отдаём"
 
 # 2. Без фото (текст или файл): у вопросов фото нет
 v2 = svc.create_victorina(owner.id, "Текст", subject_id=None)
@@ -75,7 +78,7 @@ ws = load_workbook(io.BytesIO(blob)).active
 header = [c.value for c in ws[1]]
 link_col = header.index("Image Link")
 link = ws.cell(row=2, column=link_col + 1).value
-assert link == f"{WEB_APP_URL}/api/images/{v1.questions[0].image_token}", link
+assert link == f"{WEB_APP_URL}/api/images/{q1.image_token}", link
 name, blob, count = svc.export_quizizz(owner.id, v2.id)
 ws = load_workbook(io.BytesIO(blob)).active
 assert ws.cell(row=2, column=link_col + 1).value in (None, ""), "без фото ссылки быть не должно"
@@ -104,7 +107,7 @@ with SessionLocal() as s:
     s.add(Topic(subject_id=subj.id, title="Инфляция", summary="", chunk_ids=[]))
     s.commit()
 vs = svc.create_victorina(owner.id, "Мои вопросы", subject_id=subj.id)
-asyncio.run(svc.import_questions(owner.id, vs.id, TEXT, [photo]))  # 2 вопроса с фото по предмету
+asyncio.run(svc.import_questions(owner.id, vs.id, MARKED, [photo, photo]))  # оба вопроса с метками — с фото по предмету
 
 quiz = asyncio.run(svc.create_quiz(owner.id, subj.id, "daily", 9))
 qs = quiz.questions
@@ -164,7 +167,7 @@ assert "[картинка 1]" in text and "[картинка 2]" in text, text
 assert text.index("[картинка 1]") < text.index("Вопрос 2."), "метка стоит на своём месте"
 
 vd = svc.create_victorina(owner.id, "Из документа", subject_id=None)
-n = asyncio.run(svc.import_questions(owner.id, vd.id, text, images, strict=True))
+n = asyncio.run(svc.import_questions(owner.id, vd.id, text, images))
 assert n == 3, n
 qd = svc.get_victorina(owner.id, vd.id).questions
 assert [q.text for q in qd] == ["Какой квартал максимальный (см. график)?", "Что такое инфляция?",
@@ -238,7 +241,7 @@ assert "[картинка 3]" in pdf_text[pdf_text.index("Вопрос 4."):], "
 vp = svc.create_victorina(owner.id, "Из PDF", subject_id=None)
 txt, imgs = asyncio.run(svc.text_and_images_from_upload("вопросы.pdf", pdf_bytes))
 assert len(imgs) == 3, len(imgs)
-n_pdf = asyncio.run(svc.import_questions(owner.id, vp.id, txt, imgs, strict=True))
+n_pdf = asyncio.run(svc.import_questions(owner.id, vp.id, txt, imgs))
 assert n_pdf == 4, n_pdf
 qp = svc.get_victorina(owner.id, vp.id).questions
 assert [q.text for q in qp] == ["Какой квартал максимальный?", "Что такое инфляция?", "Что показано на схеме?",
