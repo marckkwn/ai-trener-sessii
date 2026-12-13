@@ -63,9 +63,10 @@ async def main():
     quiz = await svc.create_quiz(u.id, s.id, "daily")
     assert len(quiz.questions) == 10, len(quiz.questions)
     assert calls["gen"] == 1
-    # Второй тест берётся из запаса, сгенерированного с первым, — без запроса к ИИ
-    quiz7 = await svc.create_quiz(u.id, s.id, "daily", 7)
-    assert len(quiz7.questions) == 7 and calls["gen"] == 1, calls
+    # Второй тест берётся из запаса, сгенерированного с первым, — без запроса к ИИ.
+    # Сегодня в плане одна тема (5 вопросов в запасе), поэтому тест на 5 вопросов; на 7 не хватает — идёт к ИИ.
+    quiz7 = await svc.create_quiz(u.id, s.id, "daily", 5)
+    assert len(quiz7.questions) == 5 and calls["gen"] == 1, calls
     assert not {q.id for q in quiz7.questions} & {q.id for q in quiz.questions}
     # Запас (3 вопроса) не скрыт за API
     from app.db import Quiz, SessionLocal

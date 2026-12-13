@@ -158,7 +158,7 @@ async def main():
     oq = await svc.create_quiz(u.id, s.id, "daily", 45)
     assert len(oq.questions) == 45 and all(q.kind == "open" for q in oq.questions)
     for q in oq.questions:
-        svc.answer_open(u.id, q.id, "Световой луч преломляется")
+        await svc.answer_open(u.id, q.id, "Световой луч преломляется")
     orig, calls = svc.ai.grade_open_answers, []
 
     async def flaky(items, lang):
